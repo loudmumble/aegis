@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+dist/
+
+# Build artifacts — keep compiled binaries, exclude build cache
+build/lib/
+build/.work/
+build/bdist.linux-x86_64/
+
+# Go UI shell (private dependency — not included in public release)
+build/aegis-ui
+ui/
+
+# Environment
+.env
