@@ -185,13 +185,25 @@ BUILTIN_RULES: list[dict[str, Any]] = [
     {
         "id": "AEGIS-009",
         "name": "Periodic Network Beaconing",
-        "description": "Strong autocorrelation at second-scale intervals indicates periodic network callbacks. "
+        "description": "Strong autocorrelation or spectral periodicity at second-scale intervals indicates periodic network callbacks. "
         "Combined with beaconing-range timing, this is a high-confidence C2 indicator.",
         "severity": "high",
-        "tags": ["cadence", "c2", "autocorrelation", "beaconing"],
+        "tags": ["cadence", "c2", "autocorrelation", "spectral", "beaconing"],
         "conditions": {
             "autocorrelation_min": 0.70,
+            "spectral_peak_min": 0.70,
             "mean_iat_range": [500, 10000],
+        },
+    },
+    {
+        "id": "AEGIS-010",
+        "name": "Autonomous Agentic Loop Detected",
+        "description": "Flow exhibits repeating prompt -> TTFT pause -> token streaming cycles "
+        "characteristic of an autonomous LLM agent loop.",
+        "severity": "high",
+        "tags": ["cadence", "llm", "agent-loop"],
+        "conditions": {
+            "agentic_loop_detected": True,
         },
     },
 ]
@@ -209,18 +221,32 @@ class RuleEngine:
             self._load_custom_rules(rules_dir)
 
     def _load_custom_rules(self, rules_dir: Path) -> None:
-        """Load YAML rule files from a directory."""
-        for rule_file in sorted(rules_dir.glob("*.yml")):
+        """Load YAML/JSON rule files from a directory."""
+        import json
+        import logging
+
+        log = logging.getLogger(__name__)
+        rule_files = sorted(
+            list(rules_dir.glob("*.yml"))
+            + list(rules_dir.glob("*.yaml"))
+            + list(rules_dir.glob("*.json"))
+        )
+        for rule_file in rule_files:
             try:
-                with open(rule_file) as f:
-                    data = yaml.safe_load(f)
+                with open(rule_file, encoding="utf-8") as f:
+                    if rule_file.suffix == ".json":
+                        data = json.load(f)
+                    else:
+                        data = yaml.safe_load(f)
                 if isinstance(data, list):
                     for item in data:
-                        self.rules.append(Rule.from_dict(item))
+                        if isinstance(item, dict):
+                            self.rules.append(Rule.from_dict(item))
                 elif isinstance(data, dict):
                     self.rules.append(Rule.from_dict(data))
-            except Exception:
-                continue  # Skip malformed rule files
+            except Exception as exc:
+                log.warning("Skipping malformed rule file %s: %s", rule_file, exc)
+                continue
 
     def evaluate(
         self,
@@ -342,7 +368,21 @@ class RuleEngine:
                     continue
 
             # Autocorrelation check
-            if "autocorrelation_min" in cond:
+            has_auto = "autocorrelation_min" in cond
+            has_spec = "spectral_peak_min" in cond
+            if has_auto and has_spec:
+                if cadence_result.autocorrelation_peak >= cond["autocorrelation_min"]:
+                    matched_conditions.append(
+                        f"autocorrelation={cadence_result.autocorrelation_peak:.3f}"
+                    )
+                elif cadence_result.spectral_peak_score >= cond["spectral_peak_min"]:
+                    matched_conditions.append(
+                        f"spectral_peak={cadence_result.spectral_peak_score:.3f}"
+                    )
+                else:
+                    all_match = False
+                    continue
+            elif has_auto:
                 if cadence_result.autocorrelation_peak >= cond["autocorrelation_min"]:
                     matched_conditions.append(
                         f"autocorrelation={cadence_result.autocorrelation_peak:.3f}"
@@ -350,9 +390,29 @@ class RuleEngine:
                 else:
                     all_match = False
                     continue
+            elif has_spec:
+                if cadence_result.spectral_peak_score >= cond["spectral_peak_min"]:
+                    matched_conditions.append(
+                        f"spectral_peak={cadence_result.spectral_peak_score:.3f}"
+                    )
+                else:
+                    all_match = False
+                    continue
 
-            # Byte volume check (requires flow)
-            if "min_bytes" in cond and flow:
+            if "agentic_loop_detected" in cond:
+                if cadence_result.agentic_loop_detected == cond["agentic_loop_detected"]:
+                    matched_conditions.append(
+                        f"agentic_loop_cycles={cadence_result.agentic_loop_cycles}"
+                    )
+                else:
+                    all_match = False
+                    continue
+
+            # Byte volume check (requires flow — fail closed if flow is absent)
+            if "min_bytes" in cond:
+                if flow is None:
+                    all_match = False
+                    continue
                 total = flow.total_bytes_forward + flow.total_bytes_reverse
                 if total >= cond["min_bytes"]:
                     matched_conditions.append(f"bytes={total:,}")

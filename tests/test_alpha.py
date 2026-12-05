@@ -717,11 +717,11 @@ class TestRuleMatch:
 
 class TestBuiltinRules:
     def test_nine_rules_exist(self) -> None:
-        assert len(BUILTIN_RULES) == 9
+        assert len(BUILTIN_RULES) == 10
 
     def test_rule_ids_sequential(self) -> None:
         ids = [r["id"] for r in BUILTIN_RULES]
-        expected = [f"AEGIS-{i:03d}" for i in range(1, 10)]
+        expected = [f"AEGIS-{i:03d}" for i in range(1, 11)]
         assert ids == expected
 
     def test_all_rules_have_required_fields(self) -> None:
@@ -742,7 +742,7 @@ class TestBuiltinRules:
 class TestRuleEngine:
     def test_loads_builtin_rules(self) -> None:
         engine = RuleEngine(builtin_enabled=True)
-        assert len(engine.rules) == 9
+        assert len(engine.rules) == 10
 
     def test_disabled_builtin(self) -> None:
         engine = RuleEngine(builtin_enabled=False)
@@ -800,7 +800,7 @@ class TestRuleEngine:
         bad_file = rules_dir / "bad.yml"
         bad_file.write_text(":::invalid yaml {{{}}}}")
         engine = RuleEngine(rules_dir=rules_dir, builtin_enabled=True)
-        assert len(engine.rules) == 9
+        assert len(engine.rules) == 10
 
     def test_evaluate_aegis_001_matches(self) -> None:
         """AEGIS-001: LLM Streaming Cadence — classification=agent, confidence>=0.6,
@@ -1451,7 +1451,7 @@ class TestCLI:
         clean = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
         assert "AEGIS-001" in clean
         assert "AEGIS-009" in clean
-        assert "9 rules loaded" in clean
+        assert "10 rules loaded" in clean
 
     def test_help(self) -> None:
         from click.testing import CliRunner
@@ -1495,7 +1495,7 @@ class TestCLI:
         result = runner.invoke(main, ["rules", "--config", str(config_path)])
         assert result.exit_code == 0
         clean = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
-        assert "9 rules loaded" in clean
+        assert "10 rules loaded" in clean
 
 
 # ============================================================================

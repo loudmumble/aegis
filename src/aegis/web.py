@@ -1,23 +1,78 @@
+import asyncio
+import hmac
 import json
+import os
+import threading
+import time
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import AegisConfig
 from .detection.rules import RuleEngine
 
+_MAX_ALERTS = 10000
+_MAX_ANALYSES = 5000
+_START_TIME = time.time()
 _ALERTS: list[dict] = []
 _RULES: list[dict] = []
 _ANALYSES: list[dict] = []
+_TAILER_STOP = threading.Event()
 
 
-def _load_default_rules() -> None:
-    """Lazily populate _RULES from the built-in RuleEngine."""
+def start_jsonl_tailer(path: Path, interval: float = 1.0) -> threading.Thread:
+    """Incrementally tail alerts.jsonl in a daemon thread so live alerts appear in the web UI."""
+    stop_event = _TAILER_STOP
+    stop_event.clear()
+    offset = path.stat().st_size if path.is_file() else 0
+
+    def _loop() -> None:
+        nonlocal offset
+        while not stop_event.wait(timeout=interval):
+            if not path.is_file():
+                continue
+            try:
+                size = path.stat().st_size
+                if size < offset:
+                    offset = 0
+                if size == offset:
+                    continue
+                with open(path, "r", encoding="utf-8") as f:
+                    f.seek(offset)
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            item = json.loads(line)
+                            if isinstance(item, dict):
+                                if "type" not in item and item.get("title"):
+                                    item["type"] = item["title"]
+                                push_alert(item)
+                        except json.JSONDecodeError:
+                            continue
+                    offset = f.tell()
+            except OSError:
+                continue
+
+    th = threading.Thread(target=_loop, daemon=True, name="aegis-jsonl-tailer")
+    th.start()
+    return th
+
+
+def _load_default_rules(cfg: AegisConfig | None = None) -> None:
+    """Lazily populate _RULES from the RuleEngine."""
     if _RULES:
         return
-    engine = RuleEngine(builtin_enabled=True)
+    if cfg is not None:
+        engine = RuleEngine(
+            rules_dir=cfg.rules.rules_dir,
+            builtin_enabled=cfg.rules.builtin_enabled,
+        )
+    else:
+        engine = RuleEngine(builtin_enabled=True)
     for rule in engine.rules:
         _RULES.append(rule.to_dict())
 
@@ -25,11 +80,15 @@ def _load_default_rules() -> None:
 def push_alert(alert_dict: dict) -> None:
     """Append an alert so the web UI can display it."""
     _ALERTS.append(alert_dict)
+    if len(_ALERTS) > _MAX_ALERTS:
+        del _ALERTS[: len(_ALERTS) - _MAX_ALERTS]
 
 
 def push_analysis(analysis_dict: dict) -> None:
     """Append an analysis result for the web UI."""
     _ANALYSES.append(analysis_dict)
+    if len(_ANALYSES) > _MAX_ANALYSES:
+        del _ANALYSES[: len(_ANALYSES) - _MAX_ANALYSES]
 
 
 def load_rules(rules_list: list[dict]) -> None:
@@ -38,28 +97,79 @@ def load_rules(rules_list: list[dict]) -> None:
     _RULES.extend(rules_list)
 
 
+def load_alerts_from_jsonl(path: Path) -> int:
+    """Load persisted alerts from alerts.jsonl into memory. Returns number loaded."""
+    if not path.is_file():
+        return 0
+    loaded = 0
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    if "type" not in item and item.get("title"):
+                        item["type"] = item["title"]
+                    push_alert(item)
+                    loaded += 1
+            except json.JSONDecodeError:
+                continue
+    except OSError:
+        return loaded
+    return loaded
+
+
 def create_app(config: AegisConfig | None = None) -> FastAPI:
     cfg = config or AegisConfig()
 
     app = FastAPI(
         title="Aegis",
         description="Behavioral IDS for Agentic Attacks",
-        version="0.3.0b1",
+        version="0.3.0",
     )
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=[
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://127.0.0.1:8000",
+            "http://localhost:8000",
+        ],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization"],
     )
 
+    @app.middleware("http")
+    async def security_and_auth_middleware(request: Request, call_next):
+        api_token = os.environ.get("AEGIS_API_TOKEN", "")
+        if api_token and request.url.path.startswith("/api/"):
+            auth = request.headers.get("authorization", "")
+            expected = f"Bearer {api_token}"
+            if not hmac.compare_digest(auth, expected):
+                return JSONResponse(status_code=401, content={"error": "unauthorized"})
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'"
+        )
+        return response
+
+    app.state.config = cfg
+    if cfg.rules.rules_dir.exists() or not _RULES:
+        _RULES.clear()
+        _load_default_rules(cfg)
+    if cfg.alerts.json_log_enabled and cfg.alerts.json_log_path.is_file() and not _ALERTS:
+        load_alerts_from_jsonl(cfg.alerts.json_log_path)
     app.include_router(router)
     return app
 
-
-from fastapi import APIRouter
 
 router = APIRouter()
 
@@ -71,11 +181,13 @@ def index() -> HTMLResponse:
 
 @router.get("/health")
 def health_check() -> dict:
-    return {"status": "ok", "service": "aegis", "version": "0.3.0b1"}
+    return {"status": "ok", "service": "aegis", "version": "0.3.0"}
 
 
 @router.get("/api/alerts")
 def get_alerts(limit: int = 50) -> dict:
+    if limit <= 0:
+        return {"alerts": [], "count": len(_ALERTS)}
     return {"alerts": _ALERTS[-limit:], "count": len(_ALERTS)}
 
 
@@ -93,21 +205,14 @@ def get_analyses() -> dict:
 
 @router.get("/api/stats")
 def get_stats() -> dict:
-    if not _ALERTS:
-        return {
-            "total_alerts": 0,
-            "by_type": {},
-            "by_severity": {"critical": 0, "high": 0, "medium": 0, "low": 0},
-        }
-
-    by_type = {}
+    by_type: dict[str, int] = {}
     by_severity = {"critical": 0, "high": 0, "medium": 0, "low": 0}
 
     for a in _ALERTS:
-        atype = a.get("type", "unknown")
+        atype = a.get("type") or a.get("title") or a.get("rule_name") or "unknown"
         by_type[atype] = by_type.get(atype, 0) + 1
 
-        sev = a.get("severity", "low")
+        sev = str(a.get("severity", "low")).lower()
         if sev in by_severity:
             by_severity[sev] += 1
 
@@ -117,6 +222,62 @@ def get_stats() -> dict:
         "by_severity": by_severity,
         "total_analyses": len(_ANALYSES),
     }
+
+
+@router.get("/metrics")
+def prometheus_metrics() -> PlainTextResponse:
+    """Expose Prometheus text exposition metrics."""
+    stats = get_stats()
+    by_sev = stats["by_severity"]
+    if not _RULES:
+        _load_default_rules()
+    uptime = max(0.0, time.time() - _START_TIME)
+    lines = [
+        "# HELP aegis_alerts_total Total alerts by severity.",
+        "# TYPE aegis_alerts_total counter",
+    ]
+    for sev in ("critical", "high", "medium", "low"):
+        lines.append(f'aegis_alerts_total{{severity="{sev}"}} {by_sev.get(sev, 0)}')
+    lines.extend(
+        [
+            "# HELP aegis_analyses_total Total analyses recorded.",
+            "# TYPE aegis_analyses_total counter",
+            f"aegis_analyses_total {stats['total_analyses']}",
+            "# HELP aegis_rules_loaded Number of loaded detection rules.",
+            "# TYPE aegis_rules_loaded gauge",
+            f"aegis_rules_loaded {len(_RULES)}",
+            "# HELP aegis_uptime_seconds Web dashboard uptime in seconds.",
+            "# TYPE aegis_uptime_seconds gauge",
+            f"aegis_uptime_seconds {uptime:.2f}",
+            "",
+        ]
+    )
+    return PlainTextResponse(
+        "\n".join(lines),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
+
+
+@router.get("/api/events")
+async def sse_events(request: Request) -> StreamingResponse:
+    """Server-Sent Events stream pushing new alerts to connected dashboards."""
+    async def event_generator():
+        yield 'event: connected\ndata: {"service":"aegis","version":"0.3.0"}\n\n'
+        last_idx = len(_ALERTS)
+        while True:
+            if await request.is_disconnected():
+                break
+            if len(_ALERTS) > last_idx:
+                for alert in _ALERTS[last_idx:]:
+                    yield f"event: alert\ndata: {json.dumps(alert)}\n\n"
+                last_idx = len(_ALERTS)
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    )
 
 
 _WEB_UI = """<!DOCTYPE html>
@@ -246,22 +407,34 @@ header p{color:var(--dim);margin-top:0.5rem;font-size:1.1rem}
 
 <script>
 const API = '';
+function esc(v) {
+    return String(v == null ? '' : v)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+function safeSev(s) {
+    const v = String(s || 'low').toLowerCase();
+    return ['critical', 'high', 'medium', 'low'].includes(v) ? v : 'low';
+}
 
 async function loadStats() {
     try {
         const d = await fetch(API + '/api/stats').then(r => r.json());
-        document.getElementById('totalAlerts').textContent = d.total_alerts;
-        document.getElementById('criticalCount').textContent = d.by_severity.critical;
-        document.getElementById('highCount').textContent = d.by_severity.high;
-        document.getElementById('analysesCount').textContent = d.total_analyses;
+        document.getElementById('totalAlerts').textContent = d.total_alerts || 0;
+        document.getElementById('criticalCount').textContent = (d.by_severity && d.by_severity.critical) || 0;
+        document.getElementById('highCount').textContent = (d.by_severity && d.by_severity.high) || 0;
+        document.getElementById('analysesCount').textContent = d.total_analyses || 0;
         
-        const types = d.by_type;
+        const types = d.by_type || {};
         const grid = document.getElementById('typeGrid');
         if (Object.keys(types).length) {
             grid.innerHTML = Object.entries(types).map(([type, count]) => `
                 <div class="type-card">
-                    <div class="type">${type}</div>
-                    <div class="count">${count}</div>
+                    <div class="type">${esc(type)}</div>
+                    <div class="count">${esc(count)}</div>
                 </div>
             `).join('');
         }
@@ -274,20 +447,22 @@ async function loadAlerts() {
     try {
         const d = await fetch(API + '/api/alerts?limit=20').then(r => r.json());
         const list = document.getElementById('alertsList');
-        if (!d.alerts.length) {
+        if (!d.alerts || !d.alerts.length) {
             list.innerHTML = '<p style="color:var(--dim)">No alerts detected</p>';
             return;
         }
-        list.innerHTML = d.alerts.map(a => `
-            <div class="alert ${a.severity || 'low'}">
+        list.innerHTML = d.alerts.map(a => {
+            const sev = safeSev(a.severity);
+            return `
+            <div class="alert ${sev}">
                 <div class="header">
-                    <span class="type">${a.type || 'Unknown Alert'}</span>
-                    <span class="severity ${a.severity || 'low'}">${(a.severity || 'low').toUpperCase()}</span>
+                    <span class="type">${esc(a.title || a.type || a.rule_name || 'Unknown Alert')}</span>
+                    <span class="severity ${sev}">${esc(sev.toUpperCase())}</span>
                 </div>
-                <div class="detail">${a.description || ''}</div>
-                <div class="time">${a.timestamp || ''}</div>
+                <div class="detail">${esc(a.description || '')}</div>
+                <div class="time">${esc(a.timestamp || '')}</div>
             </div>
-        `).join('');
+        `}).join('');
     } catch(e) {
         console.error(e);
     }
@@ -297,15 +472,15 @@ async function loadRules() {
     try {
         const d = await fetch(API + '/api/rules').then(r => r.json());
         const list = document.getElementById('rulesList');
-        if (!d.rules.length) {
+        if (!d.rules || !d.rules.length) {
             list.innerHTML = '<p style="color:var(--dim)">No rules loaded</p>';
             return;
         }
         list.innerHTML = d.rules.map(r => `
             <div class="rule-card">
-                <div class="name">${r.name}</div>
-                <div class="desc">${r.description || ''}</div>
-                <div class="meta">Severity: ${r.severity || 'low'} | Type: ${r.type || 'unknown'}</div>
+                <div class="name">${esc(r.name)}</div>
+                <div class="desc">${esc(r.description || '')}</div>
+                <div class="meta">Severity: ${esc(r.severity || 'low')} | ID: ${esc(r.id || '')}</div>
             </div>
         `).join('');
     } catch(e) {
@@ -317,17 +492,17 @@ async function loadAnalyses() {
     try {
         const d = await fetch(API + '/api/analyses').then(r => r.json());
         const list = document.getElementById('analysesList');
-        if (!d.analyses.length) {
+        if (!d.analyses || !d.analyses.length) {
             list.innerHTML = '<p style="color:var(--dim)">No analyses yet</p>';
             return;
         }
         list.innerHTML = d.analyses.slice().reverse().map(a => `
             <div class="alert">
                 <div class="header">
-                    <span class="type">${a.target || 'Unknown'}</span>
-                    <span class="severity low">${a.status || 'pending'}</span>
+                    <span class="type">${esc(a.target || a.flow_key || 'Unknown')}</span>
+                    <span class="severity low">${esc(a.status || a.classification || 'completed')}</span>
                 </div>
-                <div class="time">${a.timestamp || ''}</div>
+                <div class="time">${esc(a.timestamp || '')}</div>
             </div>
         `).join('');
     } catch(e) {
@@ -348,6 +523,12 @@ loadStats();
 loadAlerts();
 loadRules();
 loadAnalyses();
+if (window.EventSource) {
+    try {
+        const es = new EventSource(API + '/api/events');
+        es.addEventListener('alert', () => { loadStats(); loadAlerts(); });
+    } catch(e) {}
+}
 setInterval(() => { loadStats(); loadAlerts(); }, 5000);
 </script>
 </body>

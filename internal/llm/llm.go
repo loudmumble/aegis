@@ -7,11 +7,22 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/loudmumble/aegis/internal/config"
 )
+
+const maxLLMResponseBytes = 10 << 20 // 10 MiB
+
+func validateBaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid Ollama base URL: %q", raw)
+	}
+	return nil
+}
 
 // Response represents an LLM response.
 type Response struct {
@@ -31,10 +42,17 @@ type Client struct {
 
 // NewClient creates a new LLM client.
 func NewClient(cfg config.OllamaConfig) *Client {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 120
+	}
 	c := &Client{
 		Config: cfg,
 		httpClient: &http.Client{
-			Timeout: time.Duration(cfg.Timeout) * time.Second,
+			Timeout: time.Duration(timeout) * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}
 	c.checkAvailability()
@@ -42,13 +60,23 @@ func NewClient(cfg config.OllamaConfig) *Client {
 }
 
 func (c *Client) checkAvailability() {
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(c.Config.BaseURL + "/api/tags")
+	if err := validateBaseURL(c.Config.BaseURL); err != nil {
+		c.available = false
+		return
+	}
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get(strings.TrimRight(c.Config.BaseURL, "/") + "/api/tags")
 	if err != nil {
 		c.available = false
 		return
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	c.available = resp.StatusCode == 200
 }
 
@@ -89,21 +117,32 @@ func (c *Client) Generate(prompt, system, model string, timeout, maxTokens int) 
 		},
 	}
 
-	data, _ := json.Marshal(body)
-	req, err := http.NewRequest("POST", c.Config.BaseURL+"/api/chat", bytes.NewReader(data))
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest("POST", strings.TrimRight(c.Config.BaseURL, "/")+"/api/chat", bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: time.Duration(timeout) * time.Second}
+	client := c.httpClient
+	if timeout != c.Config.Timeout {
+		client = &http.Client{
+			Timeout: time.Duration(timeout) * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMResponseBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +158,9 @@ func (c *Client) Generate(prompt, system, model string, timeout, maxTokens int) 
 
 	rawContent := ""
 	if msg, ok := result["message"].(map[string]interface{}); ok {
-		rawContent = fmt.Sprintf("%v", msg["content"])
+		if s, ok := msg["content"].(string); ok {
+			rawContent = s
+		}
 	}
 
 	content, thinking := extractThinking(rawContent)
@@ -165,7 +206,7 @@ func (c *Client) ListModels() ([]map[string]interface{}, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLLMResponseBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -232,17 +273,18 @@ func (c *Client) Benchmark(model, prompt string, maxTokens, timeout int) map[str
 }
 
 func extractThinking(content string) (string, string) {
-	if !strings.Contains(content, "<think>") {
+	startIdx := strings.Index(content, "<think>")
+	if startIdx < 0 {
 		return content, ""
 	}
-	thinkStart := strings.Index(content, "<think>") + len("<think>")
-	if strings.Contains(content, "</think>") {
-		thinkEnd := strings.Index(content, "</think>")
-		thinking := strings.TrimSpace(content[thinkStart:thinkEnd])
-		content = strings.TrimSpace(content[thinkEnd+len("</think>"):])
-		return content, thinking
+	thinkStart := startIdx + len("<think>")
+	rest := content[thinkStart:]
+	if relEnd := strings.Index(rest, "</think>"); relEnd >= 0 {
+		thinking := strings.TrimSpace(rest[:relEnd])
+		after := strings.TrimSpace(rest[relEnd+len("</think>"):])
+		return after, thinking
 	}
-	thinking := strings.TrimSpace(content[thinkStart:])
+	thinking := strings.TrimSpace(rest)
 	return "", thinking
 }
 

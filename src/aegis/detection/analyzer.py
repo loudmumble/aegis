@@ -134,7 +134,18 @@ class ThreatAnalyzer:
         context = self._build_analysis_context(suspicious, cadence_results, flows)
 
         try:
-            result = self.llm.generate_json(context, THREAT_ANALYSIS_SYSTEM)
+            reasoning_model = getattr(self.config.ollama, "reasoning_model", None)
+            primary_model = getattr(self.config.ollama, "model", None)
+            target_model = (
+                reasoning_model
+                if (len(suspicious) > 1 and reasoning_model and reasoning_model != primary_model)
+                else None
+            )
+            result = self.llm.generate_json(
+                context, THREAT_ANALYSIS_SYSTEM, model=target_model
+            )
+            if not isinstance(result, dict):
+                result = None
         except Exception:
             result = None
 
@@ -148,7 +159,17 @@ class ThreatAnalyzer:
                 analysis_time=time.time() - start,
             )
 
-        verdict = self._parse_verdict(result)
+        try:
+            verdict = self._parse_verdict(result)
+        except Exception:
+            return ThreatVerdict(
+                severity="medium",
+                classification="suspicious_automation",
+                summary=f"Detected {len(suspicious)} flows with agent-like cadence "
+                + "but LLM response could not be parsed.",
+                confidence=0.5,
+                analysis_time=time.time() - start,
+            )
         verdict.analysis_time = time.time() - start
         return verdict
 
@@ -222,26 +243,47 @@ class ThreatAnalyzer:
     @staticmethod
     def _parse_verdict(data: dict[str, Any]) -> ThreatVerdict:
         """Parse LLM JSON response into ThreatVerdict."""
+        if not isinstance(data, dict):
+            raise ValueError("Threat verdict JSON must be an object")
+
+        def _safe_float(val: Any, default: float = 0.5) -> float:
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return default
+
         intent_chains: list[IntentChain] = []
-        for chain_data in data.get("intent_chains", []):
-            intent_chains.append(
-                IntentChain(
-                    chain_id=str(chain_data.get("chain_id", "")),
-                    steps=chain_data.get("steps", []),
-                    attack_type=str(chain_data.get("attack_type", "unknown")),
-                    confidence=float(chain_data.get("confidence", 0.5)),
+        raw_chains = data.get("intent_chains", [])
+        if isinstance(raw_chains, list):
+            for chain_data in raw_chains:
+                if not isinstance(chain_data, dict):
+                    continue
+                steps = chain_data.get("steps", [])
+                intent_chains.append(
+                    IntentChain(
+                        chain_id=str(chain_data.get("chain_id", "")),
+                        steps=steps if isinstance(steps, list) else [],
+                        attack_type=str(chain_data.get("attack_type", "unknown")),
+                        confidence=_safe_float(chain_data.get("confidence", 0.5)),
+                    )
                 )
-            )
 
         mitre: list[dict[str, str]] = []
-        for t in data.get("mitre_techniques", []):
-            mitre.append(
-                {
-                    "id": str(t.get("id", "")),
-                    "name": str(t.get("name", "")),
-                    "evidence": str(t.get("evidence", "")),
-                }
-            )
+        raw_mitre = data.get("mitre_techniques", [])
+        if isinstance(raw_mitre, list):
+            for t in raw_mitre:
+                if not isinstance(t, dict):
+                    continue
+                mitre.append(
+                    {
+                        "id": str(t.get("id", "")),
+                        "name": str(t.get("name", "")),
+                        "evidence": str(t.get("evidence", "")),
+                    }
+                )
+
+        raw_actions = data.get("recommended_actions", [])
+        actions = [str(a) for a in raw_actions] if isinstance(raw_actions, list) else []
 
         return ThreatVerdict(
             severity=str(data.get("severity", "medium")),
@@ -250,6 +292,6 @@ class ThreatAnalyzer:
             detailed_analysis=str(data.get("detailed_analysis", "")),
             intent_chains=intent_chains,
             mitre_techniques=mitre,
-            recommended_actions=[str(a) for a in data.get("recommended_actions", [])],
-            confidence=float(data.get("confidence", 0.5)),
+            recommended_actions=actions,
+            confidence=_safe_float(data.get("confidence", 0.5)),
         )

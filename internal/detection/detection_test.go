@@ -236,8 +236,8 @@ func TestClassificationConstants(t *testing.T) {
 
 func TestBuiltinRules(t *testing.T) {
 	rules := BuiltinRules()
-	if len(rules) != 9 {
-		t.Errorf("expected 9 builtin rules, got %d", len(rules))
+	if len(rules) != 10 {
+		t.Errorf("expected 10 builtin rules, got %d", len(rules))
 	}
 	for _, r := range rules {
 		if r.ID == "" {
@@ -254,8 +254,8 @@ func TestBuiltinRules(t *testing.T) {
 
 func TestNewRuleEngine(t *testing.T) {
 	engine := NewRuleEngine("", true)
-	if len(engine.Rules) != 9 {
-		t.Errorf("expected 9 rules with builtins, got %d", len(engine.Rules))
+	if len(engine.Rules) != 10 {
+		t.Errorf("expected 10 rules with builtins, got %d", len(engine.Rules))
 	}
 }
 

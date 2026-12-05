@@ -77,6 +77,13 @@ class CadenceResult:
     cv: float = 0.0  # Coefficient of variation
     regularity_score: float = 0.0  # 0=chaotic, 1=perfectly regular
     autocorrelation_peak: float = 0.0
+    spectral_peak_score: float = 0.0
+    mean_payload_bytes: float = 0.0
+    payload_cv: float = 0.0
+    mtu_ratio: float = 0.0
+    agentic_loop_cycles: int = 0
+    agentic_loop_detected: bool = False
+    server_name: str = ""
 
     # Model fingerprinting
     model_fingerprints: list[ModelFingerprint] = field(default_factory=list)
@@ -94,6 +101,7 @@ class CadenceResult:
     def to_dict(self) -> dict:
         return {
             "flow": self.flow_key_str,
+            "server_name": self.server_name,
             "classification": self.classification.value,
             "confidence": round(self.confidence, 3),
             "mean_iat_ms": round(self.mean_iat_ms, 2),
@@ -101,6 +109,12 @@ class CadenceResult:
             "cv": round(self.cv, 3),
             "regularity_score": round(self.regularity_score, 3),
             "autocorrelation_peak": round(self.autocorrelation_peak, 3),
+            "spectral_peak_score": round(self.spectral_peak_score, 3),
+            "mean_payload_bytes": round(self.mean_payload_bytes, 2),
+            "payload_cv": round(self.payload_cv, 3),
+            "mtu_ratio": round(self.mtu_ratio, 3),
+            "agentic_loop_cycles": self.agentic_loop_cycles,
+            "agentic_loop_detected": self.agentic_loop_detected,
             "best_model_match": self.best_model_match,
             "transition_detected": self.transition_detected,
             "packet_count": self.packet_count,
@@ -114,17 +128,65 @@ class CadenceAnalyzer:
 
     def __init__(self, config: CadenceConfig):
         self.config: CadenceConfig = config
+        self._custom_profiles: dict[str, tuple[float, float]] = self._load_custom_profiles()
+        self._baseline_history: list[tuple[float, float]] = []  # (timestamp, regularity)
+
+    def _load_custom_profiles(self) -> dict[str, tuple[float, float]]:
+        """Load custom ITT model profiles (*.yaml, *.yml, *.json) from itt_profiles_dir."""
+        import json
+        import yaml
+
+        profiles: dict[str, tuple[float, float]] = {}
+        pdir = getattr(self.config, "itt_profiles_dir", None)
+        if not pdir or not pdir.exists():
+            return profiles
+        files = sorted(
+            list(pdir.glob("*.yaml")) + list(pdir.glob("*.yml")) + list(pdir.glob("*.json"))
+        )
+        for pf in files:
+            try:
+                with open(pf, encoding="utf-8") as f:
+                    data = json.load(f) if pf.suffix == ".json" else yaml.safe_load(f)
+                if not isinstance(data, dict):
+                    continue
+                for name, vals in data.items():
+                    if isinstance(vals, dict) and "mean_ms" in vals and "std_ms" in vals:
+                        profiles[str(name)] = (float(vals["mean_ms"]), float(vals["std_ms"]))
+                    elif isinstance(vals, (list, tuple)) and len(vals) == 2:
+                        profiles[str(name)] = (float(vals[0]), float(vals[1]))
+            except Exception:
+                continue
+        return profiles
+
+    def _check_baseline_anomaly(self, regularity: float, timestamp: float) -> str | None:
+        """Update rolling behavioral baseline and flag statistical deviations."""
+        window = max(1.0, float(self.config.baseline_window_seconds))
+        cutoff = timestamp - window
+        self._baseline_history = [(t, r) for (t, r) in self._baseline_history if t >= cutoff]
+        anomaly_msg: str | None = None
+        if len(self._baseline_history) >= 5:
+            vals = np.array([r for _, r in self._baseline_history], dtype=np.float64)
+            b_mean = float(np.mean(vals))
+            b_std = float(np.std(vals))
+            if b_std > 1e-6:
+                z = abs(regularity - b_mean) / b_std
+                if z >= self.config.anomaly_sensitivity:
+                    anomaly_msg = (
+                        f"Baseline anomaly: regularity={regularity:.3f} deviates "
+                        f"{z:.1f}σ from rolling mean {b_mean:.3f}"
+                    )
+        self._baseline_history.append((timestamp, regularity))
+        return anomaly_msg
 
     def analyze_flow(self, flow: NetworkFlow) -> CadenceResult | None:
         """Analyze a single flow for LLM cadence patterns.
 
         Returns None if the flow has insufficient data.
         """
-        # Use reverse (server→client) IATs for streaming detection
-        iats = flow.reverse_iats
+        # Use payload-bearing reverse (server→client) IATs to exclude zero-payload TCP ACKs
+        iats = flow.payload_reverse_iats
         if len(iats) < self.config.min_packets_for_analysis:
-            # Fall back to all IATs
-            iats = flow.inter_arrival_times
+            iats = flow.payload_inter_arrival_times
             if len(iats) < self.config.min_packets_for_analysis:
                 return None
 
@@ -141,8 +203,12 @@ class CadenceAnalyzer:
         std_iat = float(np.std(iat_array))
         cv = std_iat / mean_iat if mean_iat > 0 else float("inf")
 
-        regularity = self._compute_regularity(iat_array)
+        regularity = self._compute_regularity(iat_array, bucket_ms=self.config.iat_bucket_ms)
         autocorr_peak = self._compute_autocorrelation(iat_array)
+        spectral_peak = self._compute_spectral_peak(iat_array)
+        mean_payload, payload_cv, mtu_ratio = self._compute_payload_stats(flow)
+        loop_cycles = self._detect_agentic_loop(flow)
+        loop_detected = loop_cycles >= 3
         fingerprints = self._fingerprint_model(mean_iat, std_iat)
         transition_idx = self._detect_transition(iat_array)
 
@@ -158,8 +224,28 @@ class CadenceAnalyzer:
             iat_array=iat_array,
         )
 
+        if mtu_ratio > 0.6 and classification == CadenceClassification.AGENT and not loop_detected:
+            evidence.append(
+                f"High MTU packet ratio ({mtu_ratio:.0%}) — bulk transfer, not token streaming"
+            )
+            classification = CadenceClassification.HUMAN
+            confidence = max(0.5, confidence * 0.6)
+
+        if loop_detected:
+            evidence.append(
+                f"Autonomous agentic think-stream-act loop detected ({loop_cycles} cycles)"
+            )
+            if classification != CadenceClassification.MIXED:
+                classification = CadenceClassification.AGENT
+                confidence = max(confidence, 0.80)
+
+        baseline_note = self._check_baseline_anomaly(regularity, flow.last_seen or 0.0)
+        if baseline_note:
+            evidence.append(baseline_note)
+
         return CadenceResult(
             flow_key_str=flow_key_str,
+            server_name=flow.server_name,
             classification=classification,
             confidence=confidence,
             mean_iat_ms=mean_iat,
@@ -167,6 +253,12 @@ class CadenceAnalyzer:
             cv=cv,
             regularity_score=regularity,
             autocorrelation_peak=autocorr_peak,
+            spectral_peak_score=spectral_peak,
+            mean_payload_bytes=mean_payload,
+            payload_cv=payload_cv,
+            mtu_ratio=mtu_ratio,
+            agentic_loop_cycles=loop_cycles,
+            agentic_loop_detected=loop_detected,
             model_fingerprints=fingerprints,
             best_model_match=fingerprints[0].model_name if fingerprints else "",
             transition_detected=transition_idx >= 0,
@@ -175,6 +267,70 @@ class CadenceAnalyzer:
             duration_seconds=flow.duration,
             evidence=evidence,
         )
+
+    @staticmethod
+    def _compute_spectral_peak(iats: np.ndarray) -> float:
+        """Compute Rayleigh circular phase-locking periodicity score in [0.0, 1.0].
+
+        Resilient to ±25% beacon jitter where lag autocorrelation degrades.
+        """
+        if len(iats) < 10:
+            return 0.0
+        mean_val = float(np.mean(iats))
+        if mean_val <= 0:
+            return 0.0
+        theta = np.pi * (iats / mean_val)
+        rayleigh = float(np.hypot(np.mean(np.cos(theta)), np.mean(np.sin(theta))))
+        return min(1.0, max(0.0, rayleigh))
+
+    @staticmethod
+    def _compute_payload_stats(flow: NetworkFlow) -> tuple[float, float, float]:
+        """Compute (mean_payload_bytes, payload_cv, mtu_ratio>=1200B)."""
+        sizes = [p.payload_size for p in flow.reverse_packets if p.payload_size > 0]
+        if not sizes:
+            sizes = [p.payload_size for p in flow.packets if p.payload_size > 0]
+        if not sizes:
+            return 0.0, 0.0, 0.0
+        arr = np.array(sizes, dtype=np.float64)
+        mean_sz = float(np.mean(arr))
+        std_sz = float(np.std(arr))
+        cv = std_sz / mean_sz if mean_sz > 0 else 0.0
+        mtu_ratio = float(np.sum(arr >= 1200.0)) / float(len(arr))
+        return mean_sz, cv, mtu_ratio
+
+    @staticmethod
+    def _detect_agentic_loop(flow: NetworkFlow) -> int:
+        """Count repeating client-prompt -> TTFT pause -> server-token-burst cycles."""
+        pkts = [p for p in flow.packets if p.payload_size > 0]
+        if len(pkts) < 20:
+            return 0
+        cycles = 0
+        i = 0
+        n = len(pkts)
+        while i < n:
+            if pkts[i].direction != "forward":
+                i += 1
+                continue
+            last_fwd = pkts[i].timestamp
+            while i < n and pkts[i].direction == "forward":
+                last_fwd = pkts[i].timestamp
+                i += 1
+            if i >= n:
+                break
+            ttft = pkts[i].timestamp - last_fwd
+            burst_start = i
+            while i < n and pkts[i].direction == "reverse":
+                i += 1
+            burst_len = i - burst_start
+            if 0.15 <= ttft <= 15.0 and burst_len >= 5:
+                burst_iats = [
+                    (pkts[j].timestamp - pkts[j - 1].timestamp) * 1000.0
+                    for j in range(burst_start + 1, i)
+                ]
+                bm = float(np.mean(burst_iats))
+                if 5.0 < bm < 200.0:
+                    cycles += 1
+        return cycles
 
     def analyze_flows(self, flows: list[NetworkFlow]) -> list[CadenceResult]:
         """Analyze multiple flows. Returns results for flows with sufficient data."""
@@ -186,30 +342,43 @@ class CadenceAnalyzer:
         return results
 
     @staticmethod
-    def _compute_regularity(iats: np.ndarray) -> float:
+    def _compute_regularity(iats: np.ndarray, bucket_ms: float = 0.0) -> float:
         """Compute regularity score: how uniform are the inter-arrival times?
 
         Returns 0.0 (chaotic) to 1.0 (perfectly regular).
-        Based on normalized entropy of the IAT distribution.
+        Combines normalized Shannon entropy over [0, max(iats)] with CV concentration
+        so regularity is scale-invariant and bounded in [0.0, 1.0].
         """
         if len(iats) < 5:
             return 0.0
 
-        # Bin the IATs and compute histogram entropy
+        min_val = float(np.min(iats))
+        max_val = float(np.max(iats))
+        if max_val - min_val <= 1e-9:
+            return 1.0
+
         n_bins = min(50, len(iats) // 4)
         if n_bins < 3:
             return 0.0
 
-        hist, _ = np.histogram(iats, bins=n_bins, density=True)
-        hist = hist[hist > 0]
-        if len(hist) == 0:
+        low = min(0.0, min_val)
+        counts, _ = np.histogram(iats, bins=n_bins, range=(low, max_val), density=False)
+        total = float(np.sum(counts))
+        if total <= 0:
             return 0.0
+        probs = counts[counts > 0].astype(float) / total
 
-        # Normalized entropy: 0 = all mass in one bin (regular), 1 = uniform
-        entropy = -np.sum(hist * np.log2(hist + 1e-10)) / np.log2(n_bins)
-        # Invert: high entropy = low regularity
-        regularity = max(0.0, 1.0 - float(entropy))
-        return regularity
+        # Normalized Shannon entropy: 0 = all mass in one bin (regular), 1 = uniform
+        entropy = -float(np.sum(probs * np.log2(probs))) / float(np.log2(n_bins))
+        entropy_reg = max(0.0, min(1.0, 1.0 - entropy))
+
+        mean_val = float(np.mean(iats))
+        std_val = float(np.std(iats))
+        cv = std_val / mean_val if mean_val > 0 else float("inf")
+        cv_reg = float(np.exp(-cv)) if np.isfinite(cv) else 0.0
+
+        regularity = 0.15 * entropy_reg + 0.85 * cv_reg
+        return max(0.0, min(1.0, regularity))
 
     @staticmethod
     def _compute_autocorrelation(iats: np.ndarray) -> float:
@@ -241,7 +410,11 @@ class CadenceAnalyzer:
         """Compare observed IAT statistics against known LLM model and C2 beaconing profiles."""
         fingerprints: list[ModelFingerprint] = []
 
-        for model_name, (profile_mean, profile_std) in KNOWN_MODEL_PROFILES.items():
+        all_model_profiles = dict(KNOWN_MODEL_PROFILES)
+        if getattr(self, "_custom_profiles", None):
+            all_model_profiles.update(self._custom_profiles)
+
+        for model_name, (profile_mean, profile_std) in all_model_profiles.items():
             mean_dist = abs(mean_iat - profile_mean) / max(profile_std, 1.0)
             std_dist = abs(std_iat - profile_std) / max(profile_std, 1.0)
             distance = (mean_dist**2 + std_dist**2) ** 0.5
@@ -323,15 +496,19 @@ class CadenceAnalyzer:
         scores: dict[str, float] = {"agent": 0.0, "human": 0.0, "mixed": 0.0}
 
         # Feature 1: Coefficient of variation
-        if cv < 0.15:
+        jitter_thresh = self.config.human_jitter_threshold
+        if cv < jitter_thresh:
             scores["agent"] += 0.3
             evidence.append(f"Very low CV ({cv:.3f}) — suspiciously regular timing")
-        elif cv < 0.3:
+        elif cv < max(0.3, jitter_thresh * 2):
             scores["agent"] += 0.15
             evidence.append(f"Low CV ({cv:.3f}) — moderately regular")
         elif cv > 0.8:
             scores["human"] += 0.25
             evidence.append(f"High CV ({cv:.3f}) — natural timing variance")
+        elif cv > 0.40:
+            scores["human"] += 0.20
+            evidence.append(f"Elevated CV ({cv:.3f}) — natural timing variance")
         else:
             evidence.append(f"Moderate CV ({cv:.3f})")
 
@@ -341,7 +518,7 @@ class CadenceAnalyzer:
             evidence.append(
                 f"High regularity ({regularity:.3f}) — above agent threshold"
             )
-        elif regularity < self.config.human_jitter_threshold:
+        elif regularity < 0.40:
             scores["human"] += 0.2
             evidence.append(f"Low regularity ({regularity:.3f}) — human-like jitter")
 

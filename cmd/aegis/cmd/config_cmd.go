@@ -35,6 +35,6 @@ var configCmd = &cobra.Command{
 }
 
 func init() {
-	configCmd.Flags().StringVarP(&configShowPath, "file", "f", "", "Path to config JSON file to display")
+	configCmd.Flags().StringVarP(&configShowPath, "file", "f", "", "Path to config YAML or JSON file to display")
 	rootCmd.AddCommand(configCmd)
 }

@@ -1,11 +1,11 @@
 """Live network packet capture using scapy sniff.
 
-from __future__ import annotations
 Provides continuous monitoring by capturing packets from a network interface,
 grouping them into flows via FlowTracker, and periodically running cadence
 analysis to detect beaconing and agent patterns in real-time.
 """
 
+from __future__ import annotations
 
 import logging
 import threading
@@ -17,11 +17,13 @@ from typing import TYPE_CHECKING, Callable
 from .flows import FlowTracker, NetworkFlow
 from .kernel_net import FlowEnrichment, KernelNetCollector
 from ..config import CaptureConfig, CadenceConfig
-from ..detection.cadence import CadenceAnalyzer, CadenceResult
+from ..detection.cadence import CadenceAnalyzer, CadenceClassification, CadenceResult
 from ..detection.rules import RuleEngine, RuleMatch
 
 if TYPE_CHECKING:
     from .pcap_buffer import PcapRingBuffer
+    from ..alerting.pipeline import AlertPipeline
+    from ..detection.analyzer import ThreatAnalyzer
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +57,7 @@ class AnalysisCycleResult:
     flows_analyzed: int
     cycle_number: int
     timestamp: float = field(default_factory=time.time)
+    enrichments: dict[str, FlowEnrichment] = field(default_factory=dict)
 
 
 class LiveCapture:
@@ -73,6 +76,9 @@ class LiveCapture:
         analysis_interval: float = 10.0,
         pcap_buffer: "PcapRingBuffer | None" = None,
         kernel_net_collector: KernelNetCollector | None = None,
+        builtin_enabled: bool = True,
+        alert_pipeline: "AlertPipeline | None" = None,
+        threat_analyzer: "ThreatAnalyzer | None" = None,
     ):
         self.capture_config = capture_config
         self.cadence_config = cadence_config
@@ -80,52 +86,76 @@ class LiveCapture:
         self.analysis_interval = analysis_interval
         self.pcap_buffer = pcap_buffer
         self.kernel_net_collector = kernel_net_collector
+        self.alert_pipeline = alert_pipeline
+        self.threat_analyzer = threat_analyzer
 
         self.tracker = FlowTracker(flow_timeout=capture_config.flow_timeout)
         self.cadence_analyzer = CadenceAnalyzer(cadence_config)
-        self.rule_engine = RuleEngine(rules_dir=rules_dir, builtin_enabled=True)
+        self.rule_engine = RuleEngine(
+            rules_dir=rules_dir, builtin_enabled=builtin_enabled
+        )
 
         self.stats = MonitorStats()
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
         self._running = False
         self._analysis_thread: threading.Thread | None = None
         self._on_result: Callable[[AnalysisCycleResult], None] | None = None
         self._analyzed_flow_keys: set[str] = set()
+        self._last_analyzed_pkt_count: dict[str, int] = {}
         self._watchlist_triggered = False
         # Enrichment data from kernel-level monitoring, keyed by flow key string
         self.flow_enrichments: dict[str, FlowEnrichment] = {}
 
     def _packet_callback(self, pkt) -> None:
-        """Process each captured packet."""
+        """Process each captured packet (IPv4 + IPv6, TLS SNI, DNS metadata)."""
         try:
-            from scapy.all import IP, TCP, UDP
+            from scapy.all import IP, IPv6, TCP, UDP
         except ImportError:
             return
+        from .reader import extract_dns_records_from_packet, extract_tls_sni
 
-        if not pkt.haslayer(IP):
+        if pkt.haslayer(IP):
+            ip_layer = pkt[IP]
+            src_ip = ip_layer.src
+            dst_ip = ip_layer.dst
+        elif pkt.haslayer(IPv6):
+            ip_layer = pkt[IPv6]
+            src_ip = ip_layer.src
+            dst_ip = ip_layer.dst
+        else:
             return
 
-        ip_layer = pkt[IP]
-        src_ip = ip_layer.src
-        dst_ip = ip_layer.dst
         size = len(pkt)
         timestamp = float(pkt.time)
+
+        dns_recs = extract_dns_records_from_packet(pkt)
+        if dns_recs:
+            with self._lock:
+                for ip_addr, host in dns_recs.items():
+                    self.tracker.record_dns(ip_addr, host)
 
         if pkt.haslayer(TCP):
             tcp = pkt[TCP]
             flags = str(tcp.flags)
-            payload_size = len(tcp.payload) if tcp.payload else 0
-            self.tracker.process_packet(
-                timestamp=timestamp,
-                src_ip=src_ip,
-                src_port=tcp.sport,
-                dst_ip=dst_ip,
-                dst_port=tcp.dport,
-                protocol="tcp",
-                size=size,
-                flags=flags,
-                payload_size=payload_size,
-            )
-            self.stats.packets_captured += 1
+            raw_payload = bytes(tcp.payload) if tcp.payload else b""
+            with self._lock:
+                flow = self.tracker.process_packet(
+                    timestamp=timestamp,
+                    src_ip=src_ip,
+                    src_port=tcp.sport,
+                    dst_ip=dst_ip,
+                    dst_port=tcp.dport,
+                    protocol="tcp",
+                    size=size,
+                    flags=flags,
+                    payload_size=len(raw_payload),
+                )
+                if not flow.server_name and len(raw_payload) > 5:
+                    sni = extract_tls_sni(raw_payload)
+                    if sni:
+                        flow.server_name = sni
+                self.stats.packets_captured += 1
             if self.pcap_buffer and self.pcap_buffer.watchlist.is_watched(
                 dst_ip, tcp.dport
             ):
@@ -133,17 +163,18 @@ class LiveCapture:
         elif pkt.haslayer(UDP):
             udp = pkt[UDP]
             payload_size = len(udp.payload) if udp.payload else 0
-            self.tracker.process_packet(
-                timestamp=timestamp,
-                src_ip=src_ip,
-                src_port=udp.sport,
-                dst_ip=dst_ip,
-                dst_port=udp.dport,
-                protocol="udp",
-                size=size,
-                payload_size=payload_size,
-            )
-            self.stats.packets_captured += 1
+            with self._lock:
+                self.tracker.process_packet(
+                    timestamp=timestamp,
+                    src_ip=src_ip,
+                    src_port=udp.sport,
+                    dst_ip=dst_ip,
+                    dst_port=udp.dport,
+                    protocol="udp",
+                    size=size,
+                    payload_size=payload_size,
+                )
+                self.stats.packets_captured += 1
             if self.pcap_buffer and self.pcap_buffer.watchlist.is_watched(
                 dst_ip, udp.dport
             ):
@@ -151,8 +182,7 @@ class LiveCapture:
 
     def _analysis_loop(self) -> None:
         """Periodic analysis of accumulated flows."""
-        while self._running:
-            time.sleep(self.analysis_interval)
+        while self._running and not self._stop_event.wait(timeout=self.analysis_interval):
             if not self._running:
                 break
             self._run_analysis_cycle()
@@ -161,22 +191,32 @@ class LiveCapture:
         """Run one analysis cycle: expire flows, analyze, evaluate rules."""
         self.stats.analysis_cycles += 1
 
-        self.tracker.expire_flows()
+        with self._lock:
+            self.tracker.expire_flows()
 
-        analyzable = self.tracker.get_analyzable_flows(
-            min_packets=self.cadence_config.min_packets_for_analysis
-        )
-        completed_new = [
-            f
-            for f in self.tracker.completed_flows
-            if self._flow_key_str(f) not in self._analyzed_flow_keys
-            and f.packet_count >= self.cadence_config.min_packets_for_analysis
-        ]
-        all_flows = analyzable + completed_new
+            analyzable = [
+                f
+                for f in self.tracker.get_analyzable_flows(
+                    min_packets=self.cadence_config.min_packets_for_analysis
+                )
+                if f.packet_count
+                > self._last_analyzed_pkt_count.get(self._flow_key_str(f), 0)
+            ]
+            completed_new = [
+                f
+                for f in self.tracker.completed_flows
+                if self._flow_key_str(f) not in self._analyzed_flow_keys
+                and f.packet_count >= self.cadence_config.min_packets_for_analysis
+            ]
+            # Evict already-consumed completed flows to bound memory
+            if len(self.tracker.completed_flows) > 2000:
+                self.tracker.completed_flows = self.tracker.completed_flows[-500:]
+            all_flows = analyzable + completed_new
 
         if not all_flows:
             return
 
+        cycle_enrichments: dict[str, FlowEnrichment] = {}
         if self.kernel_net_collector and self.kernel_net_collector.is_running:
             kernel_connections = self.kernel_net_collector.get_connections()
             if kernel_connections:
@@ -187,15 +227,25 @@ class LiveCapture:
                     if enrichment.pid > 0:
                         fk = self._flow_key_str(flow)
                         self.flow_enrichments[fk] = enrichment
+                        cycle_enrichments[fk] = enrichment
                         logger.debug(
                             "Enriched %s → pid=%d comm=%s",
                             fk,
                             enrichment.pid,
                             enrichment.comm,
                         )
+                if len(self.flow_enrichments) > 5000:
+                    for old_key in list(self.flow_enrichments.keys())[:-2000]:
+                        self.flow_enrichments.pop(old_key, None)
 
         for f in all_flows:
-            self._analyzed_flow_keys.add(self._flow_key_str(f))
+            fk = self._flow_key_str(f)
+            self._last_analyzed_pkt_count[fk] = f.packet_count
+            if f.is_complete:
+                self._analyzed_flow_keys.add(fk)
+        if len(self._analyzed_flow_keys) > 10000:
+            self._analyzed_flow_keys.clear()
+            self._last_analyzed_pkt_count.clear()
 
         # Cadence analysis
         cadence_results = self.cadence_analyzer.analyze_flows(all_flows)
@@ -207,6 +257,32 @@ class LiveCapture:
         # Rule evaluation
         rule_matches = self.rule_engine.evaluate_all(cadence_results, all_flows)
         self.stats.alerts_generated += len(rule_matches)
+
+        # Optional LLM threat analysis for suspicious flows
+        threat_verdict = None
+        if self.threat_analyzer is not None:
+            suspicious = [
+                r
+                for r in cadence_results
+                if r.classification
+                in (CadenceClassification.AGENT, CadenceClassification.MIXED)
+            ]
+            if suspicious:
+                try:
+                    threat_verdict = self.threat_analyzer.analyze(
+                        cadence_results, all_flows
+                    )
+                except Exception:
+                    logger.debug("Live LLM analysis failed", exc_info=True)
+
+        # Route through AlertPipeline (JSONL + webhook)
+        if self.alert_pipeline is not None and (rule_matches or threat_verdict):
+            try:
+                self.alert_pipeline.process(
+                    cadence_results, rule_matches, threat_verdict
+                )
+            except Exception:
+                logger.debug("Live alert pipeline failed", exc_info=True)
 
         if self.pcap_buffer:
             for rm in rule_matches:
@@ -227,6 +303,7 @@ class LiveCapture:
             rule_matches=rule_matches,
             flows_analyzed=len(cadence_results),
             cycle_number=self.stats.analysis_cycles,
+            enrichments=cycle_enrichments,
         )
 
         if self._on_result:
@@ -274,7 +351,9 @@ class LiveCapture:
             )
 
         self._on_result = on_result
+        self._stop_event.clear()
         self._running = True
+        sniff_failed = False
 
         if self.kernel_net_collector:
             try:
@@ -307,17 +386,23 @@ class LiveCapture:
             )
         except KeyboardInterrupt as e:
             logger.debug("Exception caught: %s", e)
+        except Exception:
+            sniff_failed = True
+            raise
         finally:
             self._running = False
+            self._stop_event.set()
             if self._analysis_thread:
                 self._analysis_thread.join(timeout=2.0)
             if self.kernel_net_collector:
                 self.kernel_net_collector.stop()
-            self._run_analysis_cycle()
+            if not sniff_failed:
+                self._run_analysis_cycle()
 
     def stop(self) -> None:
         """Signal the capture to stop."""
         self._running = False
+        self._stop_event.set()
 
     def save_pcap(self, output_path: Path) -> Path | None:
         """Save captured packets to a PCAP file.

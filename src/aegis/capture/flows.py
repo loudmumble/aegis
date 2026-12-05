@@ -55,6 +55,7 @@ class NetworkFlow:
     total_bytes_forward: int = 0
     total_bytes_reverse: int = 0
     is_complete: bool = False
+    server_name: str = ""
 
     @property
     def duration(self) -> float:
@@ -103,6 +104,28 @@ class NetworkFlow:
             (rev[i].timestamp - rev[i - 1].timestamp) * 1000 for i in range(1, len(rev))
         ]
 
+    @property
+    def payload_reverse_iats(self) -> list[float]:
+        """Reverse IATs (ms) computed over payload-bearing packets only (excludes TCP ACKs)."""
+        rev_payload = [p for p in self.reverse_packets if p.payload_size > 0]
+        if len(rev_payload) < 2:
+            return self.reverse_iats
+        return [
+            (rev_payload[i].timestamp - rev_payload[i - 1].timestamp) * 1000
+            for i in range(1, len(rev_payload))
+        ]
+
+    @property
+    def payload_inter_arrival_times(self) -> list[float]:
+        """All-direction IATs (ms) over payload-bearing packets only (excludes TCP ACKs)."""
+        payload_pkts = [p for p in self.packets if p.payload_size > 0]
+        if len(payload_pkts) < 2:
+            return self.inter_arrival_times
+        return [
+            (payload_pkts[i].timestamp - payload_pkts[i - 1].timestamp) * 1000
+            for i in range(1, len(payload_pkts))
+        ]
+
     def add_packet(
         self,
         timestamp: float,
@@ -133,7 +156,7 @@ class NetworkFlow:
             self.start_time = timestamp
         self.last_seen = timestamp
 
-        if "FIN" in flags or "RST" in flags:
+        if "FIN" in flags or "RST" in flags or "F" in flags or "R" in flags:
             self.is_complete = True
 
     def to_dict(self) -> dict:
@@ -154,6 +177,7 @@ class NetworkFlow:
             "total_bytes_forward": self.total_bytes_forward,
             "total_bytes_reverse": self.total_bytes_reverse,
             "is_complete": self.is_complete,
+            "server_name": self.server_name,
         }
 
 
@@ -164,6 +188,16 @@ class FlowTracker:
         self.flows: dict[FlowKey, NetworkFlow] = {}
         self.flow_timeout: float = flow_timeout
         self.completed_flows: list[NetworkFlow] = []
+        self.dns_names: dict[str, str] = {}
+
+    def record_dns(self, ip: str, hostname: str) -> None:
+        """Cache an IP -> hostname mapping observed in passive DNS responses."""
+        if ip and hostname:
+            self.dns_names[ip] = hostname.lower().rstrip(".")
+
+    def resolve_host(self, ip: str) -> str:
+        """Look up a passively observed hostname for an IP."""
+        return self.dns_names.get(ip, "")
 
     def process_packet(
         self,
@@ -181,7 +215,8 @@ class FlowTracker:
         key = FlowKey.from_packet_fields(src_ip, src_port, dst_ip, dst_port, protocol)
 
         if key not in self.flows:
-            self.flows[key] = NetworkFlow(key=key)
+            server_name = self.resolve_host(dst_ip) or self.resolve_host(src_ip)
+            self.flows[key] = NetworkFlow(key=key, server_name=server_name)
 
         flow = self.flows[key]
         flow.add_packet(timestamp, size, src_ip, src_port, flags, payload_size)

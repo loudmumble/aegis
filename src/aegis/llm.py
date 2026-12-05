@@ -34,8 +34,8 @@ def _extract_thinking(content: str) -> tuple[str, str]:
     if "<think>" not in content:
         return content, ""
     think_start = content.index("<think>") + len("<think>")
-    if "</think>" in content:
-        think_end = content.index("</think>")
+    think_end = content.find("</think>", think_start)
+    if think_end != -1:
         thinking = content[think_start:think_end].strip()
         content = content[think_end + len("</think>") :].strip()
     else:
@@ -58,10 +58,8 @@ def _discover_gguf_model(explicit_path: str = "") -> str | None:
         if matches:
             return matches[0]
 
-    cwd_matches = sorted(glob.glob("aegis-model*.gguf"), reverse=True)
-    if cwd_matches:
-        return cwd_matches[0]
-
+    # Do NOT auto-discover GGUF models from CWD (prevents untrusted model loading
+    # when running privileged commands in shared directories).
     return None
 
 
@@ -126,10 +124,17 @@ class HybridLLMClient:
             return False
 
     def _try_init_ollama(self) -> bool:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(self.config.ollama.base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            logger.warning("Invalid Ollama base_url: %r", self.config.ollama.base_url)
+            return False
         try:
             client = httpx.Client(
                 base_url=self.config.ollama.base_url,
                 timeout=httpx.Timeout(self.config.ollama.timeout, connect=10.0),
+                follow_redirects=False,
             )
             resp = client.get("/api/tags", timeout=10.0)
             if resp.status_code == 200:
@@ -356,7 +361,7 @@ class OllamaClient(HybridLLMClient):
 
     def __init__(self, config: OllamaConfig):
         hybrid_config = HybridLLMConfig(
-            backend="auto",
+            backend="ollama",
             embedded=EmbeddedModelConfig(),
             ollama=config,
         )

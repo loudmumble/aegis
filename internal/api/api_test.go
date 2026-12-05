@@ -69,8 +69,8 @@ func TestGetAlertsNoLimit(t *testing.T) {
 func TestGetRulesLazyLoad(t *testing.T) {
 	store := newTestStore()
 	rules := store.GetRules()
-	if len(rules) != 9 {
-		t.Errorf("expected 9 builtin rules, got %d", len(rules))
+	if len(rules) != 10 {
+		t.Errorf("expected 10 builtin rules, got %d", len(rules))
 	}
 }
 
@@ -181,8 +181,8 @@ func TestRulesEndpoint(t *testing.T) {
 	var body map[string]interface{}
 	json.NewDecoder(w.Body).Decode(&body)
 	rules := body["rules"].([]interface{})
-	if len(rules) != 9 {
-		t.Errorf("expected 9 rules, got %d", len(rules))
+	if len(rules) != 10 {
+		t.Errorf("expected 10 rules, got %d", len(rules))
 	}
 }
 
@@ -235,12 +235,27 @@ func TestDashboardEndpoint(t *testing.T) {
 func TestCORSHeaders(t *testing.T) {
 	store := newTestStore()
 	router := NewRouter(store)
+
+	// Allowed localhost origin is reflected (never wildcard "*")
 	req := httptest.NewRequest("GET", "/health", nil)
+	req.Header.Set("Origin", "http://localhost:8080")
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 
-	if w.Header().Get("Access-Control-Allow-Origin") != "*" {
-		t.Error("expected CORS header")
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:8080" {
+		t.Errorf("expected allowed localhost CORS header, got %q", got)
+	}
+	if w.Header().Get("Content-Security-Policy") == "" {
+		t.Error("expected Content-Security-Policy header")
+	}
+
+	// Untrusted origin must NOT receive CORS header
+	reqEvil := httptest.NewRequest("GET", "/health", nil)
+	reqEvil.Header.Set("Origin", "https://evil.example")
+	wEvil := httptest.NewRecorder()
+	router.ServeHTTP(wEvil, reqEvil)
+	if got := wEvil.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("expected empty CORS header for untrusted origin, got %q", got)
 	}
 }
 
@@ -248,11 +263,20 @@ func TestCORSPreflight(t *testing.T) {
 	store := newTestStore()
 	router := NewRouter(store)
 	req := httptest.NewRequest("OPTIONS", "/api/alerts", nil)
+	req.Header.Set("Origin", "http://127.0.0.1:8080")
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 
 	if w.Code != 200 {
-		t.Errorf("expected 200 for OPTIONS, got %d", w.Code)
+		t.Errorf("expected 200 for allowed OPTIONS, got %d", w.Code)
+	}
+
+	reqEvil := httptest.NewRequest("OPTIONS", "/api/alerts", nil)
+	reqEvil.Header.Set("Origin", "https://evil.example")
+	wEvil := httptest.NewRecorder()
+	router.ServeHTTP(wEvil, reqEvil)
+	if wEvil.Code != 403 {
+		t.Errorf("expected 403 for untrusted OPTIONS, got %d", wEvil.Code)
 	}
 }
 
@@ -269,8 +293,8 @@ func Test404(t *testing.T) {
 }
 
 func TestVersion(t *testing.T) {
-	if Version != "0.3.0b1" {
-		t.Errorf("expected version 0.3.0b1, got %s", Version)
+	if Version != "0.3.0" {
+		t.Errorf("expected version 0.3.0, got %s", Version)
 	}
 }
 
@@ -318,11 +342,10 @@ func TestHTTPMethods(t *testing.T) {
 	store := newTestStore()
 	router := NewRouter(store)
 
-	// POST should still work (no method filtering in this simple API)
 	req := httptest.NewRequest("POST", "/health", nil)
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
-	if w.Code != 200 {
-		t.Errorf("expected 200 for POST /health, got %d", w.Code)
+	if w.Code != 405 {
+		t.Errorf("expected 405 for POST /health, got %d", w.Code)
 	}
 }

@@ -6,6 +6,8 @@ directory) and relevant flows are added to a watchlist for continued monitoring.
 """
 
 import logging
+import os
+import re
 import shutil
 import subprocess
 import threading
@@ -14,6 +16,44 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+_INTERFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_BPF_ALLOWED_RE = re.compile(r"^[A-Za-z0-9_.\s:/()!<>=&|\[\]+-]+$")
+_TRUSTED_TCPDUMP_PATHS = ("/usr/sbin/tcpdump", "/usr/bin/tcpdump", "/sbin/tcpdump", "/bin/tcpdump")
+
+
+def validate_interface(interface: str) -> str:
+    """Validate a network interface name to prevent option injection."""
+    if not interface or interface.startswith("-") or not _INTERFACE_RE.match(interface):
+        raise ValueError(f"Invalid network interface name: {interface!r}")
+    return interface
+
+
+def validate_bpf_filter(bpf_filter: str) -> str:
+    """Validate a BPF filter expression to prevent tcpdump flag injection."""
+    if not bpf_filter:
+        return ""
+    stripped = bpf_filter.strip()
+    if not stripped:
+        return ""
+    if stripped.startswith("-"):
+        raise ValueError(f"Invalid BPF filter (cannot start with '-'): {bpf_filter!r}")
+    if any(ch in stripped for ch in ("\x00", "\n", "\r", ";", "`", "$")):
+        raise ValueError(f"Invalid characters in BPF filter: {bpf_filter!r}")
+    if not _BPF_ALLOWED_RE.match(stripped):
+        raise ValueError(f"Disallowed characters in BPF filter: {bpf_filter!r}")
+    return stripped
+
+
+def _resolve_tcpdump_binary() -> str:
+    """Resolve tcpdump from trusted system directories."""
+    for candidate in _TRUSTED_TCPDUMP_PATHS:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which("tcpdump")
+    if found:
+        return found
+    return "tcpdump"
 
 
 @dataclass
@@ -89,6 +129,10 @@ class AnomalyPinner:
         self._pcap_dir = pcap_dir
         self._preserved_dir = preserved_dir
         self._preserved_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self._preserved_dir, 0o700)
+        except OSError:
+            pass
         self._pinned: list[Path] = []
         self._lock = threading.Lock()
 
@@ -100,7 +144,7 @@ class AnomalyPinner:
     ) -> list[Path]:
         """Pin current and previous segments by copying to preserved_dir."""
         pinned: list[Path] = []
-        safe_reason = reason.replace("/", "_").replace(" ", "_")[:50]
+        safe_reason = re.sub(r"[^A-Za-z0-9_-]", "_", reason)[:50] or "anomaly"
 
         for seg in (previous_segment, current_segment):
             if seg is None or not seg.exists():
@@ -139,20 +183,28 @@ class PcapRingBuffer:
         pcap_dir: Path,
         segment_duration: float = 300.0,
         max_segments: int = 6,
+        snap_length: int = 96,
     ) -> None:
         self.pcap_dir = pcap_dir
         self.segment_duration = segment_duration
         self.max_segments = max_segments
+        self.snap_length = max(0, int(snap_length))
         self.preserved_dir = pcap_dir / "preserved"
 
         self.pcap_dir.mkdir(parents=True, exist_ok=True)
         self.preserved_dir.mkdir(parents=True, exist_ok=True)
+        for d in (self.pcap_dir, self.preserved_dir):
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
 
         self.pinner = AnomalyPinner(self.pcap_dir, self.preserved_dir)
         self.watchlist = AnomalyWatchlist()
 
         self._process: subprocess.Popen[bytes] | None = None
         self._rotation_thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
         self._running = False
         self._seq = 0
         self._segments: list[Path] = []
@@ -171,22 +223,24 @@ class PcapRingBuffer:
         return self.pcap_dir / name
 
     def _start_tcpdump(self, segment_path: Path) -> subprocess.Popen[bytes]:
+        iface = validate_interface(self._interface)
+        bpf = validate_bpf_filter(self._bpf_filter)
         cmd = [
-            "tcpdump",
+            _resolve_tcpdump_binary(),
             "-i",
-            self._interface,
+            iface,
             "-w",
             str(segment_path),
             "-s",
-            "0",
+            str(self.snap_length),
         ]
-        if self._bpf_filter:
-            cmd.append(self._bpf_filter)
+        if bpf:
+            cmd.extend(["--", bpf])
 
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
         return proc
 
@@ -233,15 +287,15 @@ class PcapRingBuffer:
                         logger.debug("Exception caught: %s", e)
 
     def _rotation_loop(self) -> None:
-        while self._running:
-            time.sleep(self.segment_duration)
+        while self._running and not self._stop_event.wait(timeout=self.segment_duration):
             if self._running:
                 self._rotate()
 
     def start(self, interface: str, bpf_filter: str = "tcp") -> None:
         """Start the PCAP ring buffer."""
-        self._interface = interface
-        self._bpf_filter = bpf_filter
+        self._interface = validate_interface(interface)
+        self._bpf_filter = validate_bpf_filter(bpf_filter)
+        self._stop_event.clear()
         self._running = True
 
         first_segment = self._make_segment_path()
@@ -270,6 +324,7 @@ class PcapRingBuffer:
     def stop(self) -> None:
         """Stop the PCAP ring buffer and terminate tcpdump."""
         self._running = False
+        self._stop_event.set()
         if self._rotation_thread:
             self._rotation_thread.join(timeout=2.0)
         if self._process:
@@ -278,6 +333,11 @@ class PcapRingBuffer:
                 self._process.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
                 self._process.kill()
+            if self._process.stderr:
+                try:
+                    self._process.stderr.close()
+                except OSError:
+                    pass
             self._process = None
 
     @property

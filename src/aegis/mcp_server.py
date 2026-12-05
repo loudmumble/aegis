@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from pathlib import Path
 
@@ -24,6 +25,25 @@ from .detection.analyzer import ThreatAnalyzer
 from .alerting.pipeline import AlertPipeline
 
 server = Server("aegis")
+
+
+def _get_workspace_root() -> Path:
+    """Return the confined workspace root for MCP file operations."""
+    root = Path(os.environ.get("AEGIS_WORKSPACE_DIR", "./aegis-data")).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _resolve_confined_path(user_path: str) -> Path:
+    """Resolve user_path and ensure it stays within AEGIS_WORKSPACE_DIR."""
+    root = _get_workspace_root()
+    raw = Path(user_path)
+    candidate = (raw if raw.is_absolute() else (Path.cwd() / raw)).resolve()
+    if not candidate.is_relative_to(root):
+        raise ValueError(
+            f"Path {user_path!r} escapes allowed workspace directory {root}"
+        )
+    return candidate
 
 
 @server.list_tools()
@@ -99,9 +119,12 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
 
 
 def _run_analyze(arguments: dict) -> dict:
-    pcap_file = Path(arguments["pcap_path"]).resolve()
-    if not pcap_file.exists():
-        return {"error": f"PCAP file not found: {pcap_file}"}
+    try:
+        pcap_file = _resolve_confined_path(arguments["pcap_path"])
+    except (KeyError, ValueError) as exc:
+        return {"error": str(exc)}
+    if not pcap_file.is_file():
+        return {"error": f"PCAP file not found: {pcap_file.name}"}
 
     cfg = AegisConfig()
     cfg.ensure_dirs()
@@ -191,7 +214,11 @@ def _run_analyze(arguments: dict) -> dict:
 
 def _run_generate(arguments: dict) -> dict:
     pattern = arguments.get("pattern", "agent")
-    output_path = Path(arguments.get("output", "./aegis-data/test.pcap"))
+    raw_output = arguments.get("output", "./aegis-data/test.pcap")
+    try:
+        output_path = _resolve_confined_path(raw_output)
+    except ValueError as exc:
+        return {"error": str(exc)}
 
     try:
         result = PcapReader.generate_test_pcap(output_path, pattern=pattern)

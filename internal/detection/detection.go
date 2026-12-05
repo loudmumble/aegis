@@ -65,6 +65,7 @@ type ModelFingerprint struct {
 // CadenceResult holds the result of cadence analysis on a single flow.
 type CadenceResult struct {
 	FlowKeyStr          string                `json:"flow"`
+	ServerName          string                `json:"server_name,omitempty"`
 	Classification      CadenceClassification `json:"classification"`
 	Confidence          float64               `json:"confidence"`
 	MeanIATMs           float64               `json:"mean_iat_ms"`
@@ -72,6 +73,12 @@ type CadenceResult struct {
 	CV                  float64               `json:"cv"`
 	RegularityScore     float64               `json:"regularity_score"`
 	AutocorrelationPeak float64               `json:"autocorrelation_peak"`
+	SpectralPeakScore   float64               `json:"spectral_peak_score"`
+	MeanPayloadBytes    float64               `json:"mean_payload_bytes"`
+	PayloadCV           float64               `json:"payload_cv"`
+	MTURatio            float64               `json:"mtu_ratio"`
+	AgenticLoopCycles   int                   `json:"agentic_loop_cycles"`
+	AgenticLoopDetected bool                  `json:"agentic_loop_detected"`
 	ModelFingerprints   []ModelFingerprint    `json:"model_fingerprints,omitempty"`
 	BestModelMatch      string                `json:"best_model_match"`
 	TransitionDetected  bool                  `json:"transition_detected"`
@@ -81,40 +88,144 @@ type CadenceResult struct {
 	Evidence            []string              `json:"evidence"`
 }
 
-// ToDict serializes for JSON export.
+func safeFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0.0
+	}
+	return v
+}
+
+// ToDict serializes for JSON export (sanitizing non-finite floats).
 func (r *CadenceResult) ToDict() map[string]interface{} {
 	return map[string]interface{}{
-		"flow":                 r.FlowKeyStr,
-		"classification":       string(r.Classification),
-		"confidence":           math.Round(r.Confidence*1000) / 1000,
-		"mean_iat_ms":          math.Round(r.MeanIATMs*100) / 100,
-		"std_iat_ms":           math.Round(r.StdIATMs*100) / 100,
-		"cv":                   math.Round(r.CV*1000) / 1000,
-		"regularity_score":     math.Round(r.RegularityScore*1000) / 1000,
-		"autocorrelation_peak": math.Round(r.AutocorrelationPeak*1000) / 1000,
-		"best_model_match":     r.BestModelMatch,
-		"transition_detected":  r.TransitionDetected,
-		"packet_count":         r.PacketCount,
-		"duration_seconds":     math.Round(r.DurationSeconds*100) / 100,
-		"evidence":             r.Evidence,
+		"flow":                  r.FlowKeyStr,
+		"server_name":           r.ServerName,
+		"classification":        string(r.Classification),
+		"confidence":            math.Round(safeFloat(r.Confidence)*1000) / 1000,
+		"mean_iat_ms":           math.Round(safeFloat(r.MeanIATMs)*100) / 100,
+		"std_iat_ms":            math.Round(safeFloat(r.StdIATMs)*100) / 100,
+		"cv":                    math.Round(safeFloat(r.CV)*1000) / 1000,
+		"regularity_score":      math.Round(safeFloat(r.RegularityScore)*1000) / 1000,
+		"autocorrelation_peak":  math.Round(safeFloat(r.AutocorrelationPeak)*1000) / 1000,
+		"spectral_peak_score":   math.Round(safeFloat(r.SpectralPeakScore)*1000) / 1000,
+		"mean_payload_bytes":    math.Round(safeFloat(r.MeanPayloadBytes)*100) / 100,
+		"payload_cv":            math.Round(safeFloat(r.PayloadCV)*1000) / 1000,
+		"mtu_ratio":             math.Round(safeFloat(r.MTURatio)*1000) / 1000,
+		"agentic_loop_cycles":   r.AgenticLoopCycles,
+		"agentic_loop_detected": r.AgenticLoopDetected,
+		"best_model_match":      r.BestModelMatch,
+		"transition_detected":   r.TransitionDetected,
+		"packet_count":          r.PacketCount,
+		"duration_seconds":      math.Round(safeFloat(r.DurationSeconds)*100) / 100,
+		"evidence":              r.Evidence,
 	}
+}
+
+type baselineSample struct {
+	timestamp  float64
+	regularity float64
 }
 
 // CadenceAnalyzer analyzes network flow timing to detect LLM-driven traffic.
 type CadenceAnalyzer struct {
-	Config config.CadenceConfig
+	Config          config.CadenceConfig
+	customProfiles  map[string][2]float64
+	baselineHistory []baselineSample
 }
 
-// NewCadenceAnalyzer creates a new CadenceAnalyzer.
+// NewCadenceAnalyzer creates a new CadenceAnalyzer and loads any custom ITT profiles.
 func NewCadenceAnalyzer(cfg config.CadenceConfig) *CadenceAnalyzer {
-	return &CadenceAnalyzer{Config: cfg}
+	a := &CadenceAnalyzer{
+		Config:         cfg,
+		customProfiles: make(map[string][2]float64),
+	}
+	a.loadCustomProfiles()
+	return a
+}
+
+func (a *CadenceAnalyzer) loadCustomProfiles() {
+	if a.Config.ITTProfilesDir == "" {
+		return
+	}
+	var files []string
+	for _, pat := range []string{"*.yaml", "*.yml", "*.json"} {
+		if m, err := filepath.Glob(filepath.Join(a.Config.ITTProfilesDir, pat)); err == nil {
+			files = append(files, m...)
+		}
+	}
+	sort.Strings(files)
+	for _, path := range files {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		parsed, err := config.ParseYAMLOrJSON(data)
+		if err != nil {
+			continue
+		}
+		for name, raw := range parsed {
+			switch v := raw.(type) {
+			case map[string]interface{}:
+				meanV, ok1 := getFloat(v["mean_ms"])
+				stdV, ok2 := getFloat(v["std_ms"])
+				if ok1 && ok2 {
+					a.customProfiles[name] = [2]float64{meanV, stdV}
+				}
+			case []interface{}:
+				if len(v) == 2 {
+					meanV, ok1 := getFloat(v[0])
+					stdV, ok2 := getFloat(v[1])
+					if ok1 && ok2 {
+						a.customProfiles[name] = [2]float64{meanV, stdV}
+					}
+				}
+			}
+		}
+	}
+}
+
+func (a *CadenceAnalyzer) checkBaselineAnomaly(regularity, timestamp float64) string {
+	window := a.Config.BaselineWindowSeconds
+	if window <= 0 {
+		window = 300.0
+	}
+	cutoff := timestamp - window
+	filtered := a.baselineHistory[:0]
+	for _, s := range a.baselineHistory {
+		if s.timestamp >= cutoff {
+			filtered = append(filtered, s)
+		}
+	}
+	a.baselineHistory = filtered
+
+	var msg string
+	if len(a.baselineHistory) >= 5 {
+		vals := make([]float64, len(a.baselineHistory))
+		for i, s := range a.baselineHistory {
+			vals[i] = s.regularity
+		}
+		bMean := mean(vals)
+		bStd := stddev(vals)
+		if bStd > 1e-6 {
+			z := math.Abs(regularity-bMean) / bStd
+			sens := a.Config.AnomalySensitivity
+			if sens <= 0 {
+				sens = 2.0
+			}
+			if z >= sens {
+				msg = fmt.Sprintf("Baseline anomaly: regularity=%.3f deviates %.1fσ from rolling mean %.3f", regularity, z, bMean)
+			}
+		}
+	}
+	a.baselineHistory = append(a.baselineHistory, baselineSample{timestamp: timestamp, regularity: regularity})
+	return msg
 }
 
 // AnalyzeFlow analyzes a single flow for LLM cadence patterns.
 func (a *CadenceAnalyzer) AnalyzeFlow(flow *capture.NetworkFlow) *CadenceResult {
-	iats := flow.ReverseIATs()
+	iats := flow.PayloadReverseIATs()
 	if len(iats) < a.Config.MinPacketsForAnalysis {
-		iats = flow.InterArrivalTimes()
+		iats = flow.PayloadInterArrivalTimes()
 		if len(iats) < a.Config.MinPacketsForAnalysis {
 			return nil
 		}
@@ -133,10 +244,31 @@ func (a *CadenceAnalyzer) AnalyzeFlow(flow *capture.NetworkFlow) *CadenceResult 
 
 	regularity := computeRegularity(iats)
 	autocorrPeak := computeAutocorrelation(iats)
-	fingerprints := fingerprintModel(meanIAT, stdIAT)
+	spectralPeak := computeSpectralPeak(iats)
+	meanPayload, payloadCV, mtuRatio := computePayloadStats(flow)
+	loopCycles := detectAgenticLoop(flow)
+	loopDetected := loopCycles >= 3
+	fingerprints := a.fingerprintModelWithCustom(meanIAT, stdIAT)
 	transitionIdx := a.detectTransition(iats)
 
 	classification, confidence, evidence := a.classify(cv, regularity, autocorrPeak, fingerprints, transitionIdx, meanIAT, stdIAT, iats)
+	if mtuRatio > 0.6 && classification == ClassificationAgent && !loopDetected {
+		evidence = append(evidence, fmt.Sprintf("High MTU packet ratio (%.0f%%) — bulk transfer, not token streaming", mtuRatio*100))
+		classification = ClassificationHuman
+		confidence = math.Max(0.5, confidence*0.6)
+	}
+	if loopDetected {
+		evidence = append(evidence, fmt.Sprintf("Autonomous agentic think-stream-act loop detected (%d cycles)", loopCycles))
+		if classification != ClassificationMixed {
+			classification = ClassificationAgent
+			if confidence < 0.80 {
+				confidence = 0.80
+			}
+		}
+	}
+	if note := a.checkBaselineAnomaly(regularity, flow.LastSeen); note != "" {
+		evidence = append(evidence, note)
+	}
 
 	bestModel := ""
 	if len(fingerprints) > 0 {
@@ -145,6 +277,7 @@ func (a *CadenceAnalyzer) AnalyzeFlow(flow *capture.NetworkFlow) *CadenceResult 
 
 	return &CadenceResult{
 		FlowKeyStr:          flowKeyStr,
+		ServerName:          flow.ServerName,
 		Classification:      classification,
 		Confidence:          confidence,
 		MeanIATMs:           meanIAT,
@@ -152,6 +285,12 @@ func (a *CadenceAnalyzer) AnalyzeFlow(flow *capture.NetworkFlow) *CadenceResult 
 		CV:                  cv,
 		RegularityScore:     regularity,
 		AutocorrelationPeak: autocorrPeak,
+		SpectralPeakScore:   spectralPeak,
+		MeanPayloadBytes:    meanPayload,
+		PayloadCV:           payloadCV,
+		MTURatio:            mtuRatio,
+		AgenticLoopCycles:   loopCycles,
+		AgenticLoopDetected: loopDetected,
 		ModelFingerprints:   fingerprints,
 		BestModelMatch:      bestModel,
 		TransitionDetected:  transitionIdx >= 0,
@@ -160,6 +299,115 @@ func (a *CadenceAnalyzer) AnalyzeFlow(flow *capture.NetworkFlow) *CadenceResult 
 		DurationSeconds:     flow.Duration(),
 		Evidence:            evidence,
 	}
+}
+
+// computeSpectralPeak computes a frequency-domain / circular phase-locking periodicity score
+// in [0.0, 1.0] that detects jittered periodic C2 beacons even when lag autocorrelation is low.
+func computeSpectralPeak(iats []float64) float64 {
+	if len(iats) < 10 {
+		return 0.0
+	}
+	m := mean(iats)
+	if m <= 0 {
+		return 0.0
+	}
+	// Rayleigh circular resultant length at fundamental half-harmonic (resilient to ±25% jitter)
+	var sumCos, sumSin float64
+	for _, x := range iats {
+		theta := math.Pi * (x / m)
+		sumCos += math.Cos(theta)
+		sumSin += math.Sin(theta)
+	}
+	n := float64(len(iats))
+	rayleigh := math.Hypot(sumCos/n, sumSin/n)
+	if rayleigh > 1.0 {
+		rayleigh = 1.0
+	}
+	return rayleigh
+}
+
+// computePayloadStats computes mean payload size, payload CV, and high-MTU packet ratio (>= 1200B).
+func computePayloadStats(flow *capture.NetworkFlow) (float64, float64, float64) {
+	var sizes []float64
+	mtuCount := 0
+	for _, p := range flow.ReversePackets() {
+		if p.PayloadSize > 0 {
+			sizes = append(sizes, float64(p.PayloadSize))
+			if p.PayloadSize >= 1200 {
+				mtuCount++
+			}
+		}
+	}
+	if len(sizes) == 0 {
+		for _, p := range flow.Packets {
+			if p.PayloadSize > 0 {
+				sizes = append(sizes, float64(p.PayloadSize))
+				if p.PayloadSize >= 1200 {
+					mtuCount++
+				}
+			}
+		}
+	}
+	if len(sizes) == 0 {
+		return 0, 0, 0
+	}
+	m := mean(sizes)
+	s := stddev(sizes)
+	cv := 0.0
+	if m > 0 {
+		cv = s / m
+	}
+	return m, cv, float64(mtuCount) / float64(len(sizes))
+}
+
+// detectAgenticLoop counts repeating client-prompt -> TTFT-gap -> server-token-burst cycles.
+func detectAgenticLoop(flow *capture.NetworkFlow) int {
+	var pkts []capture.Packet
+	for _, p := range flow.Packets {
+		if p.PayloadSize > 0 {
+			pkts = append(pkts, p)
+		}
+	}
+	if len(pkts) < 20 {
+		return 0
+	}
+	cycles := 0
+	i := 0
+	for i < len(pkts) {
+		// Look for client (forward) request packet
+		if pkts[i].Direction != "forward" {
+			i++
+			continue
+		}
+		lastFwdTime := pkts[i].Timestamp
+		for i < len(pkts) && pkts[i].Direction == "forward" {
+			lastFwdTime = pkts[i].Timestamp
+			i++
+		}
+		if i >= len(pkts) {
+			break
+		}
+		// Measure TTFT gap to first reverse response packet
+		ttft := pkts[i].Timestamp - lastFwdTime
+		// Collect consecutive reverse streaming burst
+		burstStart := i
+		for i < len(pkts) && pkts[i].Direction == "reverse" {
+			i++
+		}
+		burstLen := i - burstStart
+		if ttft >= 0.15 && ttft <= 15.0 && burstLen >= 5 {
+			// Check burst IAT regularity
+			burstIATs := make([]float64, 0, burstLen-1)
+			for j := burstStart + 1; j < i; j++ {
+				burstIATs = append(burstIATs, (pkts[j].Timestamp-pkts[j-1].Timestamp)*1000)
+			}
+			bm := mean(burstIATs)
+			if bm > 5.0 && bm < 200.0 {
+				cycles++
+			}
+		}
+	}
+	return cycles
 }
 
 // AnalyzeFlows analyzes multiple flows.
@@ -226,34 +474,57 @@ func computeRegularity(iats []float64) float64 {
 		return 1.0 // All values identical = perfectly regular
 	}
 
-	binWidth := (maxVal - minVal) / float64(nBins)
+	low := 0.0
+	if minVal < low {
+		low = minVal
+	}
+	binWidth := (maxVal - low) / float64(nBins)
 	hist := make([]float64, nBins)
 	for _, v := range iats {
-		bin := int((v - minVal) / binWidth)
+		bin := int((v - low) / binWidth)
+		if bin < 0 {
+			bin = 0
+		}
 		if bin >= nBins {
 			bin = nBins - 1
 		}
 		hist[bin]++
 	}
 
-	// Normalize to density
+	// Normalize to probabilities
 	total := float64(len(iats))
 	for i := range hist {
 		hist[i] /= total
 	}
 
-	// Compute normalized entropy
+	// Compute normalized Shannon entropy
 	entropy := 0.0
-	for _, h := range hist {
-		if h > 0 {
-			entropy -= h * math.Log2(h+1e-10)
+	for _, p := range hist {
+		if p > 0 {
+			entropy -= p * math.Log2(p)
 		}
 	}
 	entropy /= math.Log2(float64(nBins))
 
-	regularity := 1.0 - entropy
+	entropyReg := 1.0 - entropy
+	if entropyReg < 0 {
+		entropyReg = 0
+	} else if entropyReg > 1 {
+		entropyReg = 1
+	}
+
+	m := mean(iats)
+	s := stddev(iats)
+	cvReg := 0.0
+	if m > 0 {
+		cvReg = math.Exp(-(s / m))
+	}
+	regularity := 0.15*entropyReg + 0.85*cvReg
 	if regularity < 0 {
-		regularity = 0
+		return 0.0
+	}
+	if regularity > 1 {
+		return 1.0
 	}
 	return regularity
 }
@@ -339,8 +610,35 @@ func fingerprintModel(meanIAT, stdIAT float64) []ModelFingerprint {
 	return fingerprints
 }
 
+func (a *CadenceAnalyzer) fingerprintModelWithCustom(meanIAT, stdIAT float64) []ModelFingerprint {
+	fps := fingerprintModel(meanIAT, stdIAT)
+	for modelName, profile := range a.customProfiles {
+		profileMean, profileStd := profile[0], profile[1]
+		denom := math.Max(profileStd, 1.0)
+		meanDist := math.Abs(meanIAT-profileMean) / denom
+		stdDist := math.Abs(stdIAT-profileStd) / denom
+		distance := math.Sqrt(meanDist*meanDist + stdDist*stdDist)
+		confidence := math.Exp(-(distance * distance) / 4.0)
+		if confidence > 0.1 {
+			fps = append(fps, ModelFingerprint{
+				ModelName:       modelName,
+				Confidence:      confidence,
+				MeanIATMs:       meanIAT,
+				ProfileDistance: distance,
+			})
+		}
+	}
+	sort.Slice(fps, func(i, j int) bool {
+		return fps[i].Confidence > fps[j].Confidence
+	})
+	return fps
+}
+
 func (a *CadenceAnalyzer) detectTransition(iats []float64) int {
 	window := a.Config.ITTWindowSize
+	if window < 10 {
+		window = 10
+	}
 	if len(iats) < window*2 {
 		return -1
 	}
@@ -359,19 +657,20 @@ func (a *CadenceAnalyzer) detectTransition(iats []float64) int {
 		cvs = append(cvs, cv)
 	}
 
-	if len(cvs) < 2 {
+	if len(cvs) < window+1 {
 		return -1
 	}
 
-	for i := 1; i < len(cvs); i++ {
-		if cvs[i-1] > 0.5 && cvs[i] < 0.2 {
-			// Confirm it stays low
+	// Compare non-overlapping adjacent windows: [i-window : i] vs [i : i+window]
+	for i := window; i < len(cvs); i++ {
+		if cvs[i-window] > 0.45 && cvs[i] < 0.25 {
 			remaining := cvs[i:]
-			if len(remaining) >= 5 {
-				avgRemaining := mean(remaining[:5])
-				if avgRemaining < 0.25 {
-					return i + window
-				}
+			checkLen := 5
+			if len(remaining) < checkLen {
+				checkLen = len(remaining)
+			}
+			if checkLen > 0 && mean(remaining[:checkLen]) < 0.30 {
+				return i
 			}
 		}
 	}
@@ -383,15 +682,22 @@ func (a *CadenceAnalyzer) classify(cv, regularity, autocorrPeak float64, fingerp
 	scores := map[string]float64{"agent": 0, "human": 0, "mixed": 0}
 
 	// Feature 1: Coefficient of variation
-	if cv < 0.15 {
+	jitterThresh := a.Config.HumanJitterThreshold
+	if jitterThresh <= 0 {
+		jitterThresh = 0.15
+	}
+	if cv < jitterThresh {
 		scores["agent"] += 0.3
 		evidence = append(evidence, fmt.Sprintf("Very low CV (%.3f) — suspiciously regular timing", cv))
-	} else if cv < 0.3 {
+	} else if cv < math.Max(0.3, jitterThresh*2) {
 		scores["agent"] += 0.15
 		evidence = append(evidence, fmt.Sprintf("Low CV (%.3f) — moderately regular", cv))
 	} else if cv > 0.8 {
 		scores["human"] += 0.25
 		evidence = append(evidence, fmt.Sprintf("High CV (%.3f) — natural timing variance", cv))
+	} else if cv > 0.40 {
+		scores["human"] += 0.20
+		evidence = append(evidence, fmt.Sprintf("Elevated CV (%.3f) — natural timing variance", cv))
 	} else {
 		evidence = append(evidence, fmt.Sprintf("Moderate CV (%.3f)", cv))
 	}
@@ -400,7 +706,7 @@ func (a *CadenceAnalyzer) classify(cv, regularity, autocorrPeak float64, fingerp
 	if regularity > a.Config.AgentRegularityThreshold {
 		scores["agent"] += 0.25
 		evidence = append(evidence, fmt.Sprintf("High regularity (%.3f) — above agent threshold", regularity))
-	} else if regularity < a.Config.HumanJitterThreshold {
+	} else if regularity < 0.40 {
 		scores["human"] += 0.2
 		evidence = append(evidence, fmt.Sprintf("Low regularity (%.3f) — human-like jitter", regularity))
 	}
@@ -517,7 +823,7 @@ func (m *RuleMatch) ToDict() map[string]interface{} {
 	}
 }
 
-// BuiltinRules returns the 9 built-in detection rules.
+// BuiltinRules returns the 10 built-in detection rules.
 func BuiltinRules() []Rule {
 	return []Rule{
 		{ID: "AEGIS-001", Name: "LLM Streaming Cadence Detected", Description: "Flow exhibits inter-arrival timing consistent with LLM token streaming.", Severity: "medium", Tags: []string{"cadence", "llm", "streaming"}, Conditions: map[string]interface{}{"classification": "agent", "min_confidence": 0.6, "mean_iat_range": []interface{}{15.0, 80.0}, "cv_max": 0.3}, Enabled: true},
@@ -528,7 +834,8 @@ func BuiltinRules() []Rule {
 		{ID: "AEGIS-006", Name: "Known LLM Model in Encrypted Traffic", Description: "Inter-token timing fingerprint matches a known LLM model.", Severity: "medium", Tags: []string{"fingerprint", "itt", "model-detection"}, Conditions: map[string]interface{}{"has_model_match": true, "model_confidence_min": 0.7}, Enabled: true},
 		{ID: "AEGIS-007", Name: "High-Volume Agent Data Transfer", Description: "Agent-classified flow has transferred a large amount of data.", Severity: "critical", Tags: []string{"exfiltration", "volume", "agent"}, Conditions: map[string]interface{}{"classification": "agent", "min_confidence": 0.6, "min_bytes": 1000000.0}, Enabled: true},
 		{ID: "AEGIS-008", Name: "C2 Beaconing Pattern", Description: "Flow exhibits periodic timing consistent with C2 beacon callbacks.", Severity: "high", Tags: []string{"cadence", "c2", "beaconing"}, Conditions: map[string]interface{}{"mean_iat_range": []interface{}{500.0, 10000.0}, "cv_max": 0.30, "regularity_min": 0.70}, Enabled: true},
-		{ID: "AEGIS-009", Name: "Periodic Network Beaconing", Description: "Strong autocorrelation at second-scale intervals indicates periodic network callbacks.", Severity: "high", Tags: []string{"cadence", "c2", "autocorrelation", "beaconing"}, Conditions: map[string]interface{}{"autocorrelation_min": 0.70, "mean_iat_range": []interface{}{500.0, 10000.0}}, Enabled: true},
+		{ID: "AEGIS-009", Name: "Periodic Network Beaconing", Description: "Strong autocorrelation or spectral periodicity at second-scale intervals indicates periodic network callbacks.", Severity: "high", Tags: []string{"cadence", "c2", "autocorrelation", "spectral", "beaconing"}, Conditions: map[string]interface{}{"autocorrelation_min": 0.70, "spectral_peak_min": 0.70, "mean_iat_range": []interface{}{500.0, 10000.0}}, Enabled: true},
+		{ID: "AEGIS-010", Name: "Autonomous Agentic Loop Detected", Description: "Flow exhibits repeating prompt -> TTFT pause -> token streaming cycles characteristic of an autonomous LLM agent loop.", Severity: "high", Tags: []string{"cadence", "llm", "agent-loop"}, Conditions: map[string]interface{}{"agentic_loop_detected": true}, Enabled: true},
 	}
 }
 
@@ -550,25 +857,55 @@ func NewRuleEngine(rulesDir string, builtinEnabled bool) *RuleEngine {
 }
 
 func (e *RuleEngine) loadCustomRules(rulesDir string) {
-	matches, err := filepath.Glob(filepath.Join(rulesDir, "*.json"))
-	if err != nil {
-		return
+	var matches []string
+	for _, pattern := range []string{"*.yaml", "*.yml", "*.json"} {
+		if m, err := filepath.Glob(filepath.Join(rulesDir, pattern)); err == nil {
+			matches = append(matches, m...)
+		}
 	}
+	sort.Strings(matches)
 	for _, path := range matches {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
 		}
-		// Try as array
+		// Try JSON array first
 		var rules []Rule
-		if err := json.Unmarshal(data, &rules); err == nil {
-			e.Rules = append(e.Rules, rules...)
+		if err := json.Unmarshal(data, &rules); err == nil && len(rules) > 0 {
+			for i := range rules {
+				if rules[i].ID != "" {
+					e.Rules = append(e.Rules, rules[i])
+				}
+			}
 			continue
 		}
-		// Try as single rule
-		var rule Rule
-		if err := json.Unmarshal(data, &rule); err == nil {
-			e.Rules = append(e.Rules, rule)
+		// Parse YAML or JSON object
+		parsed, err := config.ParseYAMLOrJSON(data)
+		if err != nil {
+			continue
+		}
+		// Support top-level "rules:" list or single rule object
+		if rawList, ok := parsed["rules"].([]interface{}); ok {
+			if jb, err := json.Marshal(rawList); err == nil {
+				var listRules []Rule
+				if err := json.Unmarshal(jb, &listRules); err == nil {
+					for i := range listRules {
+						if listRules[i].ID != "" {
+							e.Rules = append(e.Rules, listRules[i])
+						}
+					}
+					continue
+				}
+			}
+		}
+		if jb, err := json.Marshal(parsed); err == nil {
+			var rule Rule
+			if err := json.Unmarshal(jb, &rule); err == nil && rule.ID != "" {
+				if _, hasEnabled := parsed["enabled"]; !hasEnabled {
+					rule.Enabled = true
+				}
+				e.Rules = append(e.Rules, rule)
+			}
 		}
 	}
 }
@@ -718,18 +1055,50 @@ func (e *RuleEngine) Evaluate(result *CadenceResult, flow *capture.NetworkFlow) 
 			}
 		}
 
-		// Autocorrelation check
-		if v, ok := getFloat(cond["autocorrelation_min"]); ok {
-			if result.AutocorrelationPeak >= v {
+		// Autocorrelation / spectral periodicity check
+		autoMin, hasAuto := getFloat(cond["autocorrelation_min"])
+		specMin, hasSpec := getFloat(cond["spectral_peak_min"])
+		if hasAuto && hasSpec {
+			if result.AutocorrelationPeak >= autoMin {
 				matchedConditions = append(matchedConditions, fmt.Sprintf("autocorrelation=%.3f", result.AutocorrelationPeak))
+			} else if result.SpectralPeakScore >= specMin {
+				matchedConditions = append(matchedConditions, fmt.Sprintf("spectral_peak=%.3f", result.SpectralPeakScore))
+			} else {
+				allMatch = false
+				continue
+			}
+		} else if hasAuto {
+			if result.AutocorrelationPeak >= autoMin {
+				matchedConditions = append(matchedConditions, fmt.Sprintf("autocorrelation=%.3f", result.AutocorrelationPeak))
+			} else {
+				allMatch = false
+				continue
+			}
+		} else if hasSpec {
+			if result.SpectralPeakScore >= specMin {
+				matchedConditions = append(matchedConditions, fmt.Sprintf("spectral_peak=%.3f", result.SpectralPeakScore))
 			} else {
 				allMatch = false
 				continue
 			}
 		}
 
-		// Byte volume check
-		if v, ok := getFloat(cond["min_bytes"]); ok && flow != nil {
+		// Agentic think-stream-act loop check
+		if v, ok := getBool(cond["agentic_loop_detected"]); ok {
+			if result.AgenticLoopDetected == v {
+				matchedConditions = append(matchedConditions, fmt.Sprintf("agentic_loop_cycles=%d", result.AgenticLoopCycles))
+			} else {
+				allMatch = false
+				continue
+			}
+		}
+
+		// Byte volume check (fail closed when flow is nil)
+		if v, ok := getFloat(cond["min_bytes"]); ok {
+			if flow == nil {
+				allMatch = false
+				continue
+			}
 			total := flow.TotalBytesForward + flow.TotalBytesReverse
 			if float64(total) >= v {
 				matchedConditions = append(matchedConditions, fmt.Sprintf("bytes=%d", total))
@@ -768,10 +1137,9 @@ func (e *RuleEngine) EvaluateAll(cadenceResults []*CadenceResult, flows []*captu
 		allMatches = append(allMatches, matches...)
 	}
 
-	// Sort by severity
-	severityOrder := map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+	// Sort by severity using safe helper (unknown severity sorts last, not critical)
 	sort.Slice(allMatches, func(i, j int) bool {
-		return severityOrder[allMatches[i].Severity] < severityOrder[allMatches[j].Severity]
+		return SeverityOrder(allMatches[i].Severity) < SeverityOrder(allMatches[j].Severity)
 	})
 
 	return allMatches

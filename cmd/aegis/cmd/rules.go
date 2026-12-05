@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"fmt"
+	"strings"
 
+	"github.com/loudmumble/aegis/internal/config"
 	"github.com/loudmumble/aegis/internal/detection"
 	"github.com/spf13/cobra"
 )
@@ -12,20 +14,27 @@ var rulesConfigPath string
 var rulesCmd = &cobra.Command{
 	Use:   "rules",
 	Short: "List all detection rules",
-	Long:  "Display all loaded Aegis detection rules with their ID, severity, tags, and enabled status.",
+	Long:  "Display all built-in and custom Aegis detection rules with their IDs, severities, and tags.",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		rules := detection.BuiltinRules()
+		cfg := config.DefaultConfig()
+		if rulesConfigPath != "" {
+			loaded, err := config.FromFile(rulesConfigPath)
+			if err != nil {
+				return fmt.Errorf("loading config: %w", err)
+			}
+			cfg = loaded
+		}
 
-		fmt.Fprintf(cmd.OutOrStdout(), "Aegis Detection Rules (%d):\n\n", len(rules))
-		fmt.Fprintf(cmd.OutOrStdout(), "%-30s %-10s %-30s %s\n", "ID", "Severity", "Name", "Enabled")
-		fmt.Fprintf(cmd.OutOrStdout(), "%-30s %-10s %-30s %s\n", "---", "---", "---", "---")
+		engine := detection.NewRuleEngine(cfg.Rules.RulesDir, cfg.Rules.BuiltinEnabled)
+		rules := engine.Rules
+
+		fmt.Fprintln(cmd.OutOrStdout(), "Aegis Detection Rules")
+		fmt.Fprintf(cmd.OutOrStdout(), "%-12s %-38s %-10s %s\n", "ID", "Name", "Severity", "Tags")
+		fmt.Fprintln(cmd.OutOrStdout(), strings.Repeat("-", 80))
 
 		for _, r := range rules {
-			enabled := "yes"
-			if !r.Enabled {
-				enabled = "no"
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "%-30s %-10s %-30s %s\n", r.ID, r.Severity, r.Name, enabled)
+			fmt.Fprintf(cmd.OutOrStdout(), "%-12s %-38s %-10s %s\n",
+				r.ID, r.Name, strings.ToUpper(r.Severity), strings.Join(r.Tags, ", "))
 		}
 
 		fmt.Fprintf(cmd.OutOrStdout(), "\n%d rules loaded\n", len(rules))
@@ -34,6 +43,6 @@ var rulesCmd = &cobra.Command{
 }
 
 func init() {
-	rulesCmd.Flags().StringVarP(&rulesConfigPath, "config", "c", "", "Path to aegis config JSON file")
+	rulesCmd.Flags().StringVarP(&rulesConfigPath, "config", "c", "", "Path to aegis config YAML or JSON file")
 	rootCmd.AddCommand(rulesCmd)
 }

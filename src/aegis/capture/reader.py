@@ -1,8 +1,80 @@
-"""PCAP file reader using scapy for offline analysis."""
+"""PCAP/PCAPNG file reader using scapy for offline analysis with IPv6, TLS SNI, and DNS metadata."""
 
 from pathlib import Path
+import struct
 
 from .flows import FlowTracker, NetworkFlow
+
+
+def extract_tls_sni(payload: bytes) -> str:
+    """Extract plaintext SNI hostname from a TLS ClientHello payload, or ''."""
+    if len(payload) < 5 or payload[0] != 0x16:
+        return ""
+    rec_len = struct.unpack("!H", payload[3:5])[0]
+    hs = payload[5 : 5 + min(rec_len, len(payload) - 5)]
+    if len(hs) < 38 or hs[0] != 0x01:
+        return ""
+    pos = 4 + 2 + 32
+    if pos >= len(hs):
+        return ""
+    sess_len = hs[pos]
+    pos += 1 + sess_len
+    if pos + 2 > len(hs):
+        return ""
+    cipher_len = struct.unpack("!H", hs[pos : pos + 2])[0]
+    pos += 2 + cipher_len
+    if pos + 1 > len(hs):
+        return ""
+    comp_len = hs[pos]
+    pos += 1 + comp_len
+    if pos + 2 > len(hs):
+        return ""
+    ext_total = struct.unpack("!H", hs[pos : pos + 2])[0]
+    pos += 2
+    ext_end = min(len(hs), pos + ext_total)
+    while pos + 4 <= ext_end:
+        ext_type, ext_len = struct.unpack("!HH", hs[pos : pos + 4])
+        pos += 4
+        if pos + ext_len > ext_end:
+            break
+        if ext_type == 0x0000 and ext_len >= 5:
+            sn_pos = pos + 2
+            if sn_pos + 3 <= pos + ext_len and hs[sn_pos] == 0x00:
+                name_len = struct.unpack("!H", hs[sn_pos + 1 : sn_pos + 3])[0]
+                name_start = sn_pos + 3
+                if name_start + name_len <= pos + ext_len and name_len > 0:
+                    return hs[name_start : name_start + name_len].decode("ascii", errors="ignore").lower()
+        pos += ext_len
+    return ""
+
+
+def extract_dns_records_from_packet(pkt) -> dict[str, str]:
+    """Extract IP -> hostname mappings from Scapy DNS response packets."""
+    records: dict[str, str] = {}
+    try:
+        from scapy.all import DNS, DNSRR
+    except ImportError:
+        return records
+    if not pkt.haslayer(DNS):
+        return records
+    dns = pkt[DNS]
+    if getattr(dns, "qr", 0) != 1 or not getattr(dns, "ancount", 0):
+        return records
+    ans = dns.an
+    count = 0
+    while ans is not None and count < 64:
+        if isinstance(ans, DNSRR) and getattr(ans, "type", 0) in (1, 28):
+            rrname = getattr(ans, "rrname", b"")
+            if isinstance(rrname, bytes):
+                rrname = rrname.decode("ascii", errors="ignore")
+            rdata = getattr(ans, "rdata", "")
+            if rrname and isinstance(rdata, str) and rdata:
+                records[rdata] = rrname.rstrip(".").lower()
+        ans = getattr(ans, "payload", None)
+        if ans is None or not isinstance(ans, DNSRR):
+            break
+        count += 1
+    return records
 
 
 class PcapReader:
@@ -12,9 +84,9 @@ class PcapReader:
         self.tracker: FlowTracker = tracker
 
     def read_pcap(self, pcap_path: Path) -> list[NetworkFlow]:
-        """Read a PCAP file and return extracted flows."""
+        """Stream-read a PCAP/PCAPNG file and return extracted flows (IPv4 + IPv6)."""
         try:
-            from scapy.all import rdpcap, TCP, UDP, IP
+            from scapy.all import PcapReader as ScapyPcapReader, TCP, UDP, IP, IPv6
         except ImportError:
             raise RuntimeError(
                 "scapy is required for PCAP reading. Install with: pip install scapy"
@@ -23,50 +95,62 @@ class PcapReader:
         if not pcap_path.exists():
             raise FileNotFoundError(f"PCAP file not found: {pcap_path}")
 
-        packets = rdpcap(str(pcap_path))
+        last_time: float | None = None
+        with ScapyPcapReader(str(pcap_path)) as reader:
+            for pkt in reader:
+                last_time = float(pkt.time)
+                if pkt.haslayer(IP):
+                    ip_layer = pkt[IP]
+                    src_ip = ip_layer.src
+                    dst_ip = ip_layer.dst
+                elif pkt.haslayer(IPv6):
+                    ip_layer = pkt[IPv6]
+                    src_ip = ip_layer.src
+                    dst_ip = ip_layer.dst
+                else:
+                    continue
 
-        for pkt in packets:
-            if not pkt.haslayer(IP):
-                continue
+                size = len(pkt)
+                timestamp = last_time
 
-            ip_layer = pkt[IP]
-            src_ip = ip_layer.src
-            dst_ip = ip_layer.dst
-            size = len(pkt)
-            timestamp = float(pkt.time)
+                for ip_addr, host in extract_dns_records_from_packet(pkt).items():
+                    self.tracker.record_dns(ip_addr, host)
 
-            if pkt.haslayer(TCP):
-                tcp = pkt[TCP]
-                flags = str(tcp.flags)
-                payload_size = len(tcp.payload) if tcp.payload else 0
-                self.tracker.process_packet(
-                    timestamp=timestamp,
-                    src_ip=src_ip,
-                    src_port=tcp.sport,
-                    dst_ip=dst_ip,
-                    dst_port=tcp.dport,
-                    protocol="tcp",
-                    size=size,
-                    flags=flags,
-                    payload_size=payload_size,
-                )
-            elif pkt.haslayer(UDP):
-                udp = pkt[UDP]
-                payload_size = len(udp.payload) if udp.payload else 0
-                self.tracker.process_packet(
-                    timestamp=timestamp,
-                    src_ip=src_ip,
-                    src_port=udp.sport,
-                    dst_ip=dst_ip,
-                    dst_port=udp.dport,
-                    protocol="udp",
-                    size=size,
-                    payload_size=payload_size,
-                )
+                if pkt.haslayer(TCP):
+                    tcp = pkt[TCP]
+                    flags = str(tcp.flags)
+                    raw_payload = bytes(tcp.payload) if tcp.payload else b""
+                    flow = self.tracker.process_packet(
+                        timestamp=timestamp,
+                        src_ip=src_ip,
+                        src_port=tcp.sport,
+                        dst_ip=dst_ip,
+                        dst_port=tcp.dport,
+                        protocol="tcp",
+                        size=size,
+                        flags=flags,
+                        payload_size=len(raw_payload),
+                    )
+                    if not flow.server_name and len(raw_payload) > 5:
+                        sni = extract_tls_sni(raw_payload)
+                        if sni:
+                            flow.server_name = sni
+                elif pkt.haslayer(UDP):
+                    udp = pkt[UDP]
+                    payload_size = len(udp.payload) if udp.payload else 0
+                    self.tracker.process_packet(
+                        timestamp=timestamp,
+                        src_ip=src_ip,
+                        src_port=udp.sport,
+                        dst_ip=dst_ip,
+                        dst_port=udp.dport,
+                        protocol="udp",
+                        size=size,
+                        payload_size=payload_size,
+                    )
 
         # Expire all remaining flows
-        if packets:
-            last_time = float(packets[-1].time)
+        if last_time is not None:
             self.tracker.expire_flows(last_time + self.tracker.flow_timeout + 1)
 
         all_flows = self.tracker.completed_flows + self.tracker.get_active_flows()

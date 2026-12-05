@@ -4,11 +4,13 @@ Detect AI-driven attacks by their behavioral cadence — catches what signature-
 
 ## Key Features
 
-- **Cadence Analysis**: Measures Inter-Arrival Time (IAT) regularity to distinguish LLM-driven traffic from human interaction.
-- **ITT Fingerprinting**: Identifies the specific LLM model (GPT-4o, Claude, Llama, etc.) driving an encrypted stream by analyzing token generation rhythms.
-- **Transition Detection**: Automatically flags mid-session handoffs from human operators to AI agents.
-- **Rule-Based Engine**: Includes built-in rules for agentic behavior and supports custom YAML-based rule definitions.
-- **Intent Chain Analysis**: Uses LLM reasoning to correlate network flows into coherent "intent chains" (e.g., recon -> lateral movement -> exfil).
+- **Cadence Analysis**: Measures payload-bearing Inter-Arrival Time (IAT) regularity (excluding zero-payload TCP control packets) and payload-size MTU ratios to distinguish LLM-driven traffic from human interaction and bulk downloads.
+- **ITT Fingerprinting & Spectral Beacon Detection**: Identifies LLM models (GPT-4o, Claude, Llama, etc.) and detects both regular (`AEGIS-008`) and ±20% jittered C2 beacons (`AEGIS-009` via autocorrelation + Rayleigh spectral periodicity).
+- **Autonomous Agentic Loop Detection**: Detects repeating prompt -> TTFT pause -> token streaming cycles (`AEGIS-010`).
+- **Transition Detection**: Automatically flags mid-session handoffs from human operators to AI agents (`AEGIS-003`).
+- **Passive IPv6, `.pcapng`, TLS SNI & DNS Metadata**: Extracts plaintext TLS ClientHello SNI and DNS hostnames without decryption, enabling **deterministic multi-flow intent-chain correlation** even with `--skip-llm`.
+- **Rule-Based Engine & Allowlists**: 10 built-in rules, custom `.yaml`/`.yml`/`.json` rules, Phantom findings ingestion, CIDR/IP/port/SNI/process allowlists, per-flow alert cooldowns, and JSONL/ECS/CEF SIEM outputs.
+- **Live Dashboard & Observability**: Hardened local web UI (`aegis serve`) with live `alerts.jsonl` tailing, SSE streaming (`/api/events`), and Prometheus metrics (`/metrics`).
 
 ## Prerequisites
 
@@ -64,8 +66,10 @@ cp .env.example .env
 | `OLLAMA_URL` | `http://localhost:11434` | Ollama LLM server endpoint |
 | `AEGIS_MODEL` | `aegis-v2` | Primary analysis model |
 | `AEGIS_REASONING_MODEL` | `llama3.2:latest` | Reasoning model for intent chain analysis |
+| `AEGIS_API_TOKEN` | _(unset)_ | Optional bearer token to protect `/api/*` endpoints on `aegis serve` |
+| `AEGIS_WORKSPACE_DIR` | `./aegis-data` | Confined workspace root for MCP `analyze` and `generate` file operations |
 
-Environment variables override YAML config values when set.
+Environment variables override YAML config values when set (`.env` files are also loaded automatically when present).
 
 ## Configuration
 
@@ -158,6 +162,18 @@ alerts:
 | `webhook_url` | string | `""` | HTTP endpoint for webhook alert delivery |
 | `webhook_enabled` | bool | `false` | Enable webhook delivery |
 | `min_severity` | string | `low` | Minimum severity to alert on: `low`, `medium`, `high`, `critical` |
+| `cooldown_seconds` | float | `0.0` | Per-`(flow, rule_id)` alert deduplication cooldown window in seconds |
+| `output_format` | string | `jsonl` | Alert log serialization format: `jsonl`, `ecs` (Elastic Common Schema), or `cef` |
+
+#### `allowlist` section (opt-in false-positive suppression)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `cidrs` | list[string] | `[]` | CIDR blocks to exclude (e.g. `["10.10.0.0/16"]`) |
+| `ips` | list[string] | `[]` | Exact IP addresses to exclude |
+| `ports` | list[int] | `[]` | Ports to exclude (e.g. `[9090]`) |
+| `snis` | list[string] | `[]` | TLS SNI / DNS hostnames (supports suffix wildcards like `*.internal.corp`) |
+| `processes` | list[string] | `[]` | Process names (`comm` via eBPF) to exclude |
 
 ## Architecture
 
@@ -167,10 +183,13 @@ Aegis is designed as a passive network analysis pipeline that correlates packet 
 
 | Command | Description |
 |---------|-------------|
-| `aegis analyze` | Analyze a PCAP file for agentic traffic patterns |
+| `aegis analyze` | Analyze a PCAP file (or synthetic flows) for agentic traffic patterns |
 | `aegis generate` | Generate synthetic PCAP for testing cadence detection |
 | `aegis rules` | List all built-in and custom detection rules |
 | `aegis monitor` | Live network monitoring for agentic traffic patterns |
+| `aegis serve` | Start the hardened local web dashboard & REST API |
+| `aegis mcp` | Start the MCP stdio server (confined to `AEGIS_WORKSPACE_DIR`) |
+| `aegis ingest-phantom` | Ingest Phantom findings JSON to generate custom YAML detection rules |
 
 ### `aegis analyze`
 
@@ -323,29 +342,27 @@ aegis generate --pattern human --output clean.pcap
 aegis analyze clean.pcap --skip-llm
 ```
 
-## Testing
+## Testing & Evals
 
-Aegis uses pytest. The test suite covers cadence analysis, rule evaluation, flow tracking, alert pipeline, and CLI behavior.
+Aegis includes Go unit/race tests, Python pytest suites, and an end-to-end behavioral & security evaluation harness:
 
 ```bash
-# Install test dependencies
+# Go tests (with race detector) and build
+make vet
+make test-race
+make build
+
+# Python test suite
 pip install -e ".[dev]"
+PYTHONPATH=src pytest -v
 
-# Run the full test suite
-pytest
-
-# Run with verbose output
-pytest -v
-
-# Run a specific test module
-pytest tests/test_cadence.py -v
+# End-to-end functional, detection-accuracy, and security evals
+python3 evals/run_evals.py
 ```
-
-The full suite has **178 tests**, all of which should pass on a clean install. If any fail, check that libpcap is installed and that you're running Python 3.11 or later.
 
 ## Integration
 
-Aegis can ingest vulnerability findings from **Phantom** to automatically update its detection rules, creating a dynamic defense loop against newly discovered attack vectors.
+Aegis can ingest vulnerability findings from **Phantom** (`aegis ingest-phantom findings.json`) to automatically generate scoped custom YAML detection rules in `rules_dir`, creating a dynamic defense loop against newly discovered attack vectors.
 
 ## Related Projects
 

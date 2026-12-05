@@ -7,6 +7,7 @@ from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
@@ -124,6 +125,18 @@ def analyze(
     else:
         console.print("  [green]No rules triggered.[/]")
 
+    # Phase 3b: Deterministic multi-flow intent correlation (works with --skip-llm)
+    from .detection.correlator import correlate_intent_chains
+
+    det_chains = correlate_intent_chains(cadence_results, flows)
+    if det_chains:
+        console.print(f"\n[bold]Correlated Intent Chains ({len(det_chains)}):[/]")
+        for ch in det_chains:
+            console.print(
+                f"  [yellow]{rich_escape(ch.chain_id)}[/] {rich_escape(ch.attack_type)} "
+                f"(confidence: {ch.confidence:.0%})"
+            )
+
     # Phase 4: LLM threat analysis
     threat_verdict = None
     if not skip_llm:
@@ -236,10 +249,10 @@ def rules(config: str | None) -> None:
     for rule in engine.rules:
         sev_style = SEVERITY_STYLES.get(rule.severity, "dim")
         table.add_row(
-            rule.id,
-            rule.name,
-            f"[{sev_style}]{rule.severity.upper()}[/]",
-            ", ".join(rule.tags),
+            rich_escape(rule.id),
+            rich_escape(rule.name),
+            f"[{sev_style}]{rich_escape(rule.severity.upper())}[/]",
+            rich_escape(", ".join(rule.tags)),
             "[green]Yes[/]" if rule.enabled else "[red]No[/]",
         )
 
@@ -252,16 +265,16 @@ def rules(config: str | None) -> None:
     "--interface",
     "-i",
     type=str,
-    default="any",
-    help="Network interface to capture on (default: any).",
+    default=None,
+    help="Network interface to capture on (default: from config or 'any').",
 )
 @click.option(
     "--filter",
     "-f",
     "bpf_filter",
     type=str,
-    default="tcp",
-    help="BPF filter expression (default: tcp).",
+    default=None,
+    help="BPF filter expression (default: from config or 'tcp').",
 )
 @click.option(
     "--interval",
@@ -285,7 +298,7 @@ def rules(config: str | None) -> None:
 @click.option(
     "--pcap-dir",
     type=click.Path(),
-    default="./aegis-data/pcap/live",
+    default=None,
     help="Directory for PCAP ring buffer segments (default: ./aegis-data/pcap/live).",
 )
 @click.option(
@@ -299,13 +312,13 @@ def rules(config: str | None) -> None:
     help="Enable eBPF kernel network monitoring for PID attribution (requires ebpf-sensors).",
 )
 def monitor(
-    interface: str,
-    bpf_filter: str,
+    interface: str | None,
+    bpf_filter: str | None,
     interval: float,
     config: str | None,
     skip_llm: bool,
     verbose: bool,
-    pcap_dir: str,
+    pcap_dir: str | None,
     preserve: bool,
     kernel_net: bool,
 ) -> None:
@@ -314,19 +327,27 @@ def monitor(
     Captures packets in real-time and analyzes them for C2 beaconing,
     LLM-driven traffic, and other agentic attack indicators.
 
-    Requires elevated privileges (sudo) for packet capture on most systems.
+    Requires elevated privileges (sudo or CAP_NET_RAW) for packet capture on most systems.
     """
     cfg = AegisConfig.from_file(Path(config)) if config else AegisConfig()
     cfg.verbose = verbose
-    cfg.capture.interface = interface
-    cfg.capture.bpf_filter = bpf_filter
+    if interface is not None:
+        cfg.capture.interface = interface
+    if bpf_filter is not None:
+        cfg.capture.bpf_filter = bpf_filter
+    effective_interface = cfg.capture.interface
+    effective_filter = cfg.capture.bpf_filter
+    effective_pcap_dir = Path(pcap_dir) if pcap_dir is not None else (cfg.capture.pcap_dir / "live")
     cfg.ensure_dirs()
 
     pcap_buffer = None
     if preserve:
         from .capture.pcap_buffer import PcapRingBuffer
 
-        pcap_buffer = PcapRingBuffer(pcap_dir=Path(pcap_dir))
+        pcap_buffer = PcapRingBuffer(
+            pcap_dir=effective_pcap_dir,
+            snap_length=cfg.capture.snap_length,
+        )
 
     kernel_collector = None
     if kernel_net:
@@ -345,6 +366,20 @@ def monitor(
                 "Install with: pip install ebpf-sensors[/]"
             )
 
+    # Wire AlertPipeline (JSONL + webhook) and optional LLM threat analyzer
+    from dataclasses import replace
+
+    alert_pipeline = AlertPipeline(replace(cfg.alerts, console_enabled=False))
+    threat_analyzer = None
+    llm_client = None
+    if not skip_llm:
+        llm_client = HybridLLMClient(cfg.llm)
+        if llm_client.is_available():
+            threat_analyzer = ThreatAnalyzer(cfg, llm_client)
+        else:
+            llm_client.close()
+            llm_client = None
+
     live = LiveCapture(
         capture_config=cfg.capture,
         cadence_config=cfg.cadence,
@@ -352,16 +387,19 @@ def monitor(
         analysis_interval=interval,
         pcap_buffer=pcap_buffer,
         kernel_net_collector=kernel_collector,
+        builtin_enabled=cfg.rules.builtin_enabled,
+        alert_pipeline=alert_pipeline,
+        threat_analyzer=threat_analyzer,
     )
 
     _print_banner()
     console.print("[bold]Live Network Monitoring[/]")
-    console.print(f"  Interface: [bold]{interface}[/]")
-    console.print(f"  BPF filter: [bold]{bpf_filter}[/]")
+    console.print(f"  Interface: [bold]{rich_escape(effective_interface)}[/]")
+    console.print(f"  BPF filter: [bold]{rich_escape(effective_filter)}[/]")
     console.print(f"  Analysis interval: [bold]{interval}s[/]")
     console.print(f"  Rules loaded: [bold]{len(live.rule_engine.rules)}[/]")
     if pcap_buffer:
-        console.print(f"  PCAP ring buffer: [bold]{pcap_dir}[/]")
+        console.print(f"  PCAP ring buffer: [bold]{effective_pcap_dir}[/]")
     if kernel_collector:
         console.print("  Kernel net monitor: [bold green]enabled[/]")
     console.print("\n  Press [bold]Ctrl+C[/] to stop monitoring.\n")
@@ -387,35 +425,49 @@ def monitor(
             console.print(
                 f"  [{style}][{ts}][/] "
                 f"[{style}]{cr.classification.value.upper():>7}[/] "
-                f"{cr.flow_key_str} "
+                f"{rich_escape(cr.flow_key_str)} "
                 f"IAT={cr.mean_iat_ms:.0f}ms CV={cr.cv:.3f} "
                 f"conf={cr.confidence:.0%}"
             )
             if cr.best_model_match:
-                console.print(f"           Model: [bold]{cr.best_model_match}[/]")
-            # Push to web UI
+                console.print(f"           Model: [bold]{rich_escape(cr.best_model_match)}[/]")
+            # Surface eBPF PID attribution if available
+            for enr in result.enrichments.values():
+                if enr.pid > 0:
+                    console.print(
+                        f"           Process: [bold]pid={enr.pid} comm={rich_escape(enr.comm)}[/]"
+                    )
+                    break
+            # Push to web UI using unified schema
             try:
                 from aegis.web import push_analysis
-                push_analysis(cr.to_dict())
+                push_analysis({
+                    "target": cr.flow_key_str,
+                    "status": cr.classification.value,
+                    "timestamp": ts,
+                    **cr.to_dict(),
+                })
             except Exception as e:
-                logger.debug("Exception caught: %s", e)  # Web module may not be initialized
+                logger.debug("Exception caught: %s", e)
 
         for rm in result.rule_matches:
             sev_style = SEVERITY_STYLES.get(rm.severity, "dim")
             console.print(
-                f"  [bold {sev_style}][{ts}] ALERT: {rm.rule.name}[/] "
-                f"({rm.severity.upper()}) -- {rm.flow_key[:50]}"
+                f"  [bold {sev_style}][{ts}] ALERT: {rich_escape(rm.rule.name)}[/] "
+                f"({rich_escape(rm.severity.upper())}) -- {rich_escape(rm.flow_key[:50])}"
             )
             for cond in rm.matched_conditions[:3]:
-                console.print(f"           {cond}")
-            # Push to web UI
+                console.print(f"           {rich_escape(cond)}")
+            # Push to web UI using unified schema
             try:
                 from aegis.web import push_alert
                 push_alert({
                     "rule_id": rm.rule.id,
-                    "rule_name": rm.rule.name,
+                    "title": rm.rule.name,
+                    "type": rm.rule.name,
+                    "description": rm.details,
                     "severity": rm.severity,
-                    "flow_key": rm.flow_key,
+                    "flow": rm.flow_key,
                     "matched_conditions": rm.matched_conditions,
                     "timestamp": ts,
                 })
@@ -423,7 +475,7 @@ def monitor(
                 logger.debug("Exception caught: %s", e)
 
     if pcap_buffer:
-        pcap_buffer.start(interface=interface, bpf_filter=bpf_filter)
+        pcap_buffer.start(interface=effective_interface, bpf_filter=effective_filter)
 
     try:
         live.start(on_result=on_result)
@@ -431,7 +483,7 @@ def monitor(
         console.print(
             "\n[bold red]Permission denied.[/] Live capture requires elevated privileges."
         )
-        console.print("Run with: [bold]sudo aegis monitor[/]")
+        console.print("Run with: [bold]sudo aegis monitor[/] (or grant CAP_NET_RAW)")
         sys.exit(1)
     except RuntimeError as e:
         console.print(f"\n[bold red]Error:[/] {e}")
@@ -439,6 +491,8 @@ def monitor(
     finally:
         if pcap_buffer:
             pcap_buffer.stop()
+        if llm_client is not None:
+            llm_client.close()
         stats = live.stats
         console.rule("[bold cyan]Monitoring Complete[/]")
         console.print(f"\n  Packets captured: [bold]{stats.packets_captured:,}[/]")
@@ -549,32 +603,117 @@ def _print_threat_verdict(verdict: ThreatVerdict) -> None:
     style = SEVERITY_STYLES.get(verdict.severity, "dim")
 
     panel_content = (
-        f"[{style}]{verdict.classification.upper()}[/] — "
-        + f"Severity: [{style}]{verdict.severity.upper()}[/]\n"
+        f"[{style}]{rich_escape(verdict.classification.upper())}[/] — "
+        + f"Severity: [{style}]{rich_escape(verdict.severity.upper())}[/]\n"
         + f"Confidence: {verdict.confidence:.0%}"
     )
 
     console.print(Panel(panel_content, title="Threat Verdict", border_style=style))
 
     if verdict.summary:
-        console.print(f"\n  {verdict.summary}")
+        console.print(f"\n  {rich_escape(verdict.summary)}")
 
     if verdict.intent_chains:
         console.print(f"\n  [bold]Intent Chains ({len(verdict.intent_chains)}):[/]")
         for chain in verdict.intent_chains:
             console.print(
-                f"    [{style}]{chain.attack_type.upper()}[/] "
+                f"    [{style}]{rich_escape(chain.attack_type.upper())}[/] "
                 + f"(confidence: {chain.confidence:.0%})"
             )
             for step in chain.steps[:5]:
-                console.print(f"      - {step.get('action', '')}")
+                action = step.get("action", "") if isinstance(step, dict) else str(step)
+                console.print(f"      - {rich_escape(str(action))}")
 
     if verdict.mitre_techniques:
         console.print(f"\n  [bold]MITRE ATT&CK:[/]")
         for t in verdict.mitre_techniques[:8]:
-            console.print(f"    {t.get('id', '')} {t.get('name', '')}")
+            if isinstance(t, dict):
+                console.print(
+                    f"    {rich_escape(str(t.get('id', '')))} {rich_escape(str(t.get('name', '')))}"
+                )
 
     if verdict.recommended_actions:
         console.print(f"\n  [bold]Recommended Actions:[/]")
         for action in verdict.recommended_actions[:5]:
-            console.print(f"    - {action}")
+            console.print(f"    - {rich_escape(str(action))}")
+
+
+@main.command()
+@click.option("--host", default="127.0.0.1", help="Listen host (default: 127.0.0.1).")
+@click.option("--port", type=int, default=8080, help="Listen port (default: 8080).")
+@click.option(
+    "--config",
+    "-c",
+    type=click.Path(exists=True),
+    default=None,
+    help="Path to aegis config YAML file.",
+)
+def serve(host: str, port: int, config: str | None) -> None:
+    """Start the Aegis web dashboard and REST API."""
+    try:
+        import uvicorn
+        from .web import create_app
+    except ImportError:
+        console.print(
+            "[bold red]Error:[/] Web dashboard requires fastapi and uvicorn. "
+            "Install with: pip install -e '.[web]'"
+        )
+        sys.exit(1)
+
+    cfg = AegisConfig.from_file(Path(config)) if config else AegisConfig()
+    app = create_app(cfg)
+    if cfg.alerts.json_log_enabled and cfg.alerts.json_log_path:
+        from .web import start_jsonl_tailer
+
+        start_jsonl_tailer(cfg.alerts.json_log_path, interval=1.0)
+    console.print(f"Aegis web dashboard starting at http://{host}:{port}")
+    uvicorn.run(app, host=host, port=port)
+
+
+@main.command()
+def mcp() -> None:
+    """Start the Aegis MCP stdio server."""
+    import asyncio
+    from .mcp_server import main as mcp_main
+
+    asyncio.run(mcp_main())
+
+
+@main.command("ingest-phantom")
+@click.argument("findings_path", type=click.Path(exists=True))
+@click.option(
+    "--config",
+    "-c",
+    type=click.Path(exists=True),
+    default=None,
+    help="Path to aegis config YAML file.",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Validate findings and preview rules without writing files.",
+)
+def ingest_phantom(findings_path: str, config: str | None, dry_run: bool) -> None:
+    """Ingest Phantom vulnerability findings JSON to generate custom detection rules."""
+    from .detection.phantom import ingest_phantom_findings
+
+    cfg = AegisConfig.from_file(Path(config)) if config else AegisConfig()
+    try:
+        rules, written = ingest_phantom_findings(
+            Path(findings_path), cfg.rules.rules_dir, dry_run=dry_run
+        )
+    except (ValueError, OSError) as exc:
+        console.print(f"[bold red]Error:[/] {rich_escape(str(exc))}")
+        sys.exit(1)
+
+    if dry_run:
+        console.print(f"Dry run: [bold]{len(rules)}[/] rule(s) would be generated:")
+    else:
+        console.print(
+            f"Generated [bold]{len(written)}[/] rule(s) in {cfg.rules.rules_dir}:"
+        )
+    for r in rules:
+        console.print(
+            f"  [{SEVERITY_STYLES.get(r.severity, 'dim')}]{r.severity.upper()}[/] "
+            f"{rich_escape(r.id)} — {rich_escape(r.name)}"
+        )

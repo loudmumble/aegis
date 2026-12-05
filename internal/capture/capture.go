@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -48,6 +49,8 @@ type NetworkFlow struct {
 	TotalBytesForward int
 	TotalBytesReverse int
 	IsComplete        bool
+	ServerName        string
+	hasPackets        bool
 }
 
 // NewNetworkFlow creates an empty flow for the given key.
@@ -57,7 +60,7 @@ func NewNetworkFlow(key FlowKey) *NetworkFlow {
 
 // Duration returns the flow duration in seconds.
 func (f *NetworkFlow) Duration() float64 {
-	if f.StartTime > 0 {
+	if f.hasPackets || f.StartTime > 0 {
 		return f.LastSeen - f.StartTime
 	}
 	return 0.0
@@ -131,6 +134,48 @@ func (f *NetworkFlow) ReverseIATs() []float64 {
 	return iats
 }
 
+// PayloadReverseIATs returns reverse-direction IATs (ms) computed strictly over
+// payload-bearing packets (excluding zero-payload TCP ACK/SYN/FIN control packets).
+// Falls back to ReverseIATs if no payload-size metadata is present.
+func (f *NetworkFlow) PayloadReverseIATs() []float64 {
+	rev := f.ReversePackets()
+	var payloadPkts []Packet
+	for _, p := range rev {
+		if p.PayloadSize > 0 {
+			payloadPkts = append(payloadPkts, p)
+		}
+	}
+	if len(payloadPkts) < 2 {
+		return f.ReverseIATs()
+	}
+	iats := make([]float64, 0, len(payloadPkts)-1)
+	for i := 1; i < len(payloadPkts); i++ {
+		delta := (payloadPkts[i].Timestamp - payloadPkts[i-1].Timestamp) * 1000
+		iats = append(iats, delta)
+	}
+	return iats
+}
+
+// PayloadInterArrivalTimes returns all-direction IATs (ms) over payload-bearing packets,
+// falling back to InterArrivalTimes when no payload metadata is present.
+func (f *NetworkFlow) PayloadInterArrivalTimes() []float64 {
+	var payloadPkts []Packet
+	for _, p := range f.Packets {
+		if p.PayloadSize > 0 {
+			payloadPkts = append(payloadPkts, p)
+		}
+	}
+	if len(payloadPkts) < 2 {
+		return f.InterArrivalTimes()
+	}
+	iats := make([]float64, 0, len(payloadPkts)-1)
+	for i := 1; i < len(payloadPkts); i++ {
+		delta := (payloadPkts[i].Timestamp - payloadPkts[i-1].Timestamp) * 1000
+		iats = append(iats, delta)
+	}
+	return iats
+}
+
 // AddPacket adds a packet to this flow, determining direction automatically.
 func (f *NetworkFlow) AddPacket(timestamp float64, size int, srcIP string, srcPort int, flags string, payloadSize int) {
 	direction := "forward"
@@ -151,12 +196,13 @@ func (f *NetworkFlow) AddPacket(timestamp float64, size int, srcIP string, srcPo
 	}
 	f.Packets = append(f.Packets, pkt)
 
-	if f.StartTime == 0.0 {
+	if !f.hasPackets {
 		f.StartTime = timestamp
+		f.hasPackets = true
 	}
 	f.LastSeen = timestamp
 
-	if containsFlag(flags, "FIN") || containsFlag(flags, "RST") {
+	if containsFlag(flags, "FIN") || containsFlag(flags, "RST") || containsFlag(flags, "F") || containsFlag(flags, "R") {
 		f.IsComplete = true
 	}
 }
@@ -188,6 +234,7 @@ func (f *NetworkFlow) ToDict() map[string]interface{} {
 		"total_bytes_forward": f.TotalBytesForward,
 		"total_bytes_reverse": f.TotalBytesReverse,
 		"is_complete":         f.IsComplete,
+		"server_name":         f.ServerName,
 	}
 }
 
@@ -196,6 +243,7 @@ type FlowTracker struct {
 	Flows          map[FlowKey]*NetworkFlow
 	CompletedFlows []*NetworkFlow
 	FlowTimeout    float64
+	DNSNames       map[string]string
 }
 
 // NewFlowTracker creates a FlowTracker with the given timeout.
@@ -203,7 +251,27 @@ func NewFlowTracker(flowTimeout float64) *FlowTracker {
 	return &FlowTracker{
 		Flows:       make(map[FlowKey]*NetworkFlow),
 		FlowTimeout: flowTimeout,
+		DNSNames:    make(map[string]string),
 	}
+}
+
+// RecordDNS caches an IP -> hostname mapping from passive DNS observation.
+func (ft *FlowTracker) RecordDNS(ip, hostname string) {
+	if ip == "" || hostname == "" {
+		return
+	}
+	if ft.DNSNames == nil {
+		ft.DNSNames = make(map[string]string)
+	}
+	ft.DNSNames[ip] = hostname
+}
+
+// ResolveHost looks up a passively observed hostname for an IP.
+func (ft *FlowTracker) ResolveHost(ip string) string {
+	if ft.DNSNames == nil {
+		return ""
+	}
+	return ft.DNSNames[ip]
 }
 
 // ProcessPacket processes a packet and returns its flow.
@@ -213,6 +281,11 @@ func (ft *FlowTracker) ProcessPacket(timestamp float64, srcIP string, srcPort in
 	flow, exists := ft.Flows[key]
 	if !exists {
 		flow = NewNetworkFlow(key)
+		if host := ft.ResolveHost(dstIP); host != "" {
+			flow.ServerName = host
+		} else if host := ft.ResolveHost(srcIP); host != "" {
+			flow.ServerName = host
+		}
 		ft.Flows[key] = flow
 	}
 
@@ -363,11 +436,17 @@ func GenerateTestFlows(pattern string) ([]*NetworkFlow, error) {
 }
 
 // Simple deterministic pseudo-random functions for test data generation.
-var pseudoSeed uint64 = 42
+var (
+	pseudoMu   sync.Mutex
+	pseudoSeed uint64 = 42
+)
 
 func pseudoRandFloat() float64 {
+	pseudoMu.Lock()
 	pseudoSeed = pseudoSeed*6364136223846793005 + 1442695040888963407
-	return float64(pseudoSeed>>33) / float64(1<<31)
+	val := float64(pseudoSeed>>33) / float64(1<<31)
+	pseudoMu.Unlock()
+	return val
 }
 
 func pseudoRandInt(max int) int {
@@ -395,7 +474,9 @@ func pseudoExpovariate(lambda float64) float64 {
 
 // ResetPseudoSeed resets the pseudo-random seed for reproducible tests.
 func ResetPseudoSeed() {
+	pseudoMu.Lock()
 	pseudoSeed = 42
+	pseudoMu.Unlock()
 }
 
 // SortFlowsByPacketCount sorts flows by packet count descending.
