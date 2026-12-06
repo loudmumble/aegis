@@ -67,6 +67,9 @@ Requires CAP_NET_RAW capability or elevated privileges (sudo).`,
 		analyzer := detection.NewCadenceAnalyzer(cfg.Cadence)
 		alertCfg := cfg.Alerts
 		alertCfg.ConsoleEnabled = false
+		if alertCfg.CooldownSeconds <= 0 {
+			alertCfg.CooldownSeconds = 60.0 // Default live-mode deduplication cooldown
+		}
 		pipeline := alerting.NewAlertPipeline(alertCfg)
 
 		var llmClient *llm.Client
@@ -134,6 +137,7 @@ Requires CAP_NET_RAW capability or elevated privileges (sudo).`,
 					continue
 				}
 				matches := engine.EvaluateAll(results, flows)
+				chains := detection.CorrelateIntentChains(results, flows)
 				var verdict *detection.ThreatVerdict
 				if llmClient != nil {
 					var suspicious []*detection.CadenceResult
@@ -150,9 +154,12 @@ Requires CAP_NET_RAW capability or elevated privileges (sudo).`,
 						}
 					}
 				}
-				alerts := pipeline.Process(results, matches, verdict)
+				alerts := pipeline.ProcessWithChains(results, matches, verdict, chains)
 				for _, m := range matches {
 					fmt.Fprintf(cmd.OutOrStdout(), "  [%s] ALERT: %s — %s\n", m.Severity, m.Rule.Name, m.FlowKey)
+				}
+				for _, ch := range chains {
+					fmt.Fprintf(cmd.OutOrStdout(), "  [high] INTENT CHAIN %s: %s\n", ch.ChainID, ch.AttackType)
 				}
 				if monitorPreserve && len(alerts) > 0 {
 					if path, err := capture.PreserveFlowsPCAP(pcapDir, flows); err == nil {

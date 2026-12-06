@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/loudmumble/aegis/internal/api"
@@ -43,6 +44,9 @@ Endpoints:
 		if cfg.Alerts.JSONLogEnabled && cfg.Alerts.JSONLogPath != "" {
 			_ = store.LoadAlertsFromJSONL(cfg.Alerts.JSONLogPath)
 			store.StartJSONLTailer(ctx, cfg.Alerts.JSONLogPath, time.Second)
+			analysesPath := filepath.Join(filepath.Dir(cfg.Alerts.JSONLogPath), "analyses.jsonl")
+			_ = store.LoadAnalysesFromJSONL(analysesPath)
+			store.StartAnalysesTailer(ctx, analysesPath, time.Second)
 		}
 
 		fmt.Fprintf(os.Stderr, "aegis web dashboard starting at http://%s\n", serveAddr)

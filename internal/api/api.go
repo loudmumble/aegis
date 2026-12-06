@@ -81,7 +81,100 @@ func (s *Store) Subscribe() (chan map[string]interface{}, func()) {
 	return ch, unsub
 }
 
-// StartJSONLTailer incrementally tails path for newly appended alert lines until ctx is cancelled.
+func splitCEFFields(line string) []string {
+	var parts []string
+	var cur strings.Builder
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if escaped {
+			cur.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' && i+1 < len(line) && (line[i+1] == '|' || line[i+1] == '\\') {
+			escaped = true
+			continue
+		}
+		if ch == '|' && len(parts) < 7 {
+			parts = append(parts, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	parts = append(parts, cur.String())
+	return parts
+}
+
+// normalizeAlertLine parses a JSONL, ECS 8.11 JSON, or CEF line into the unified dashboard alert schema.
+func normalizeAlertLine(line string) (map[string]interface{}, bool) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return nil, false
+	}
+	if strings.HasPrefix(line, "CEF:") {
+		parts := splitCEFFields(line)
+		if len(parts) < 8 {
+			return nil, false
+		}
+		sevMap := map[string]string{"10": "critical", "9": "critical", "8": "high", "7": "high", "6": "medium", "5": "medium", "4": "low", "3": "low"}
+		sev := sevMap[strings.TrimSpace(parts[6])]
+		if sev == "" {
+			sev = "low"
+		}
+		title := parts[5]
+		return map[string]interface{}{
+			"alert_id":    parts[4],
+			"title":       title,
+			"type":        title,
+			"severity":    sev,
+			"description": parts[7],
+			"timestamp":   time.Now().UTC().Format(time.RFC3339),
+		}, true
+	}
+
+	var item map[string]interface{}
+	if err := json.Unmarshal([]byte(line), &item); err != nil {
+		return nil, false
+	}
+	// Normalize ECS 8.11 format if "@timestamp" and "ecs" are present
+	if _, isECS := item["ecs"]; isECS {
+		if ts, ok := item["@timestamp"].(string); ok && item["timestamp"] == nil {
+			item["timestamp"] = ts
+		}
+		if ruleObj, ok := item["rule"].(map[string]interface{}); ok {
+			if name, ok := ruleObj["name"].(string); ok && name != "" {
+				item["title"] = name
+				item["type"] = name
+			}
+			if desc, ok := ruleObj["description"].(string); ok && desc != "" {
+				item["description"] = desc
+			}
+		}
+		if netObj, ok := item["network"].(map[string]interface{}); ok {
+			if fl, ok := netObj["flow"].(string); ok && fl != "" {
+				item["flow"] = fl
+			}
+		}
+		if aegisObj, ok := item["aegis"].(map[string]interface{}); ok {
+			if sev, ok := aegisObj["severity"].(string); ok && sev != "" {
+				item["severity"] = sev
+			}
+			if ev, ok := aegisObj["evidence"]; ok {
+				item["evidence"] = ev
+			}
+		}
+	}
+	if _, hasType := item["type"]; !hasType {
+		if title, ok := item["title"].(string); ok && title != "" {
+			item["type"] = title
+		}
+	}
+	return item, true
+}
+
+// StartJSONLTailer incrementally tails path for newly appended alert lines (JSONL/ECS/CEF) until ctx is cancelled.
 func (s *Store) StartJSONLTailer(ctx context.Context, path string, interval time.Duration) {
 	if path == "" {
 		return
@@ -120,18 +213,90 @@ func (s *Store) StartJSONLTailer(ctx context.Context, path string, interval time
 					scanner := bufio.NewScanner(f)
 					scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024)
 					for scanner.Scan() {
+						if item, ok := normalizeAlertLine(scanner.Text()); ok {
+							s.PushAlert(item)
+						}
+					}
+					if newPos, err := f.Seek(0, io.SeekCurrent); err == nil {
+						offset = newPos
+					}
+				}
+				_ = f.Close()
+			}
+		}
+	}()
+}
+
+// LoadAnalysesFromJSONL reads persisted analysis summaries from analyses.jsonl into the store.
+func (s *Store) LoadAnalysesFromJSONL(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var item map[string]interface{}
+		if err := json.Unmarshal([]byte(line), &item); err == nil {
+			s.PushAnalysis(item)
+		}
+	}
+	return scanner.Err()
+}
+
+// StartAnalysesTailer incrementally tails analyses.jsonl for new analysis summaries.
+func (s *Store) StartAnalysesTailer(ctx context.Context, path string, interval time.Duration) {
+	if path == "" {
+		return
+	}
+	if interval <= 0 {
+		interval = time.Second
+	}
+	var offset int64
+	if info, err := os.Stat(path); err == nil {
+		offset = info.Size()
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				info, err := os.Stat(path)
+				if err != nil {
+					continue
+				}
+				if info.Size() < offset {
+					offset = 0
+				}
+				if info.Size() == offset {
+					continue
+				}
+				f, err := os.Open(path)
+				if err != nil {
+					continue
+				}
+				if _, err := f.Seek(offset, io.SeekStart); err == nil {
+					scanner := bufio.NewScanner(f)
+					scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024)
+					for scanner.Scan() {
 						line := strings.TrimSpace(scanner.Text())
 						if line == "" {
 							continue
 						}
 						var item map[string]interface{}
 						if err := json.Unmarshal([]byte(line), &item); err == nil {
-							if _, hasType := item["type"]; !hasType {
-								if title, ok := item["title"].(string); ok && title != "" {
-									item["type"] = title
-								}
-							}
-							s.PushAlert(item)
+							s.PushAnalysis(item)
 						}
 					}
 					if newPos, err := f.Seek(0, io.SeekCurrent); err == nil {
@@ -199,20 +364,9 @@ func (s *Store) LoadAlertsFromJSONL(path string) error {
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+		if item, ok := normalizeAlertLine(scanner.Text()); ok {
+			s.PushAlert(item)
 		}
-		var item map[string]interface{}
-		if err := json.Unmarshal([]byte(line), &item); err != nil {
-			continue
-		}
-		if _, hasType := item["type"]; !hasType {
-			if title, ok := item["title"].(string); ok && title != "" {
-				item["type"] = title
-			}
-		}
-		s.PushAlert(item)
 	}
 	return scanner.Err()
 }
@@ -391,6 +545,18 @@ func NewRouter(store *Store) http.Handler {
 
 	mux.HandleFunc("/api/analyses", func(w http.ResponseWriter, r *http.Request) {
 		if !requireAuth(w, r) {
+			return
+		}
+		if r.Method == http.MethodPost {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			var payload map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
+				return
+			}
+			store.PushAnalysis(payload)
+			w.WriteHeader(http.StatusCreated)
+			writeJSON(w, map[string]interface{}{"status": "accepted"})
 			return
 		}
 		if r.Method != http.MethodGet {

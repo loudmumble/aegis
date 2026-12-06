@@ -202,7 +202,8 @@ Runs the full 5-phase analysis pipeline on a PCAP file: flow extraction, cadence
 | Flag | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
 | `--config` | `-c` | path | none | Path to aegis config YAML file |
-| `--skip-llm` | | flag | `false` | Skip LLM threat analysis; runs cadence and rules only |
+| `--skip-llm` | | flag | `false` | Skip LLM threat analysis; runs cadence, rules, and deterministic correlation only |
+| `--report-md` | | path | none | Write a structured Markdown SOC incident report to the given path (`0600` perms) |
 | `--verbose` | `-v` | flag | `false` | Enable verbose output |
 
 ### `aegis generate`
@@ -249,6 +250,14 @@ Captures packets in real-time and runs cadence analysis and rule evaluation on a
 | `--pcap-dir` | | path | `./aegis-data/pcap/live` | Directory for PCAP ring buffer segments |
 | `--preserve` | | flag | `false` | Enable PCAP ring buffer (requires tcpdump) |
 | `--kernel-net` | | flag | `false` | Enable eBPF kernel network monitoring for PID attribution (requires ebpf-sensors) |
+
+### `aegis serve`
+
+```
+aegis serve [OPTIONS]
+```
+
+Starts the hardened local web dashboard and REST API (default `http://127.0.0.1:8080`). Live-tails `alerts.jsonl` (supporting native JSONL, ECS, and CEF formats) and `analyses.jsonl`, streams real-time updates via SSE (`/api/events`), and exports Prometheus metrics at `/metrics`. Set `AEGIS_API_TOKEN` to require `Authorization: Bearer <token>` on `/api/*` and `/metrics` (the dashboard includes an in-UI token bar backed by `sessionStorage`).
 
 ## Workflows
 

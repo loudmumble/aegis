@@ -264,9 +264,10 @@ func runAnalyze(args map[string]interface{}) (map[string]interface{}, error) {
 		}
 	}
 
-	// Rule evaluation (built-in + custom)
+	// Rule evaluation (built-in + custom) + deterministic intent correlation
 	engine := detection.NewRuleEngine(cfg.Rules.RulesDir, cfg.Rules.BuiltinEnabled)
 	ruleMatches := engine.EvaluateAll(cadenceResults, flows)
+	intentChains := detection.CorrelateIntentChains(cadenceResults, flows)
 
 	ruleMatchData := make([]map[string]interface{}, 0, len(ruleMatches))
 	for _, m := range ruleMatches {
@@ -294,7 +295,8 @@ func runAnalyze(args map[string]interface{}) (map[string]interface{}, error) {
 		"cadence_classification": cadenceSummary,
 		"suspicious_flows":       len(suspicious),
 		"rule_matches":           ruleMatchData,
-		"alerts_generated":       len(ruleMatches),
+		"intent_chains":          intentChains,
+		"alerts_generated":       len(ruleMatches) + len(intentChains),
 	}
 	if pcapPath != "" {
 		resp["pcap_path"] = pcapPath

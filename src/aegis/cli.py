@@ -58,11 +58,18 @@ def main() -> None:
     help="Skip LLM threat analysis (cadence + rules only).",
 )
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output.")
+@click.option(
+    "--report-md",
+    type=click.Path(),
+    default=None,
+    help="Optional path to write a structured Markdown SOC incident report.",
+)
 def analyze(
     pcap_path: str,
     config: str | None,
     skip_llm: bool,
     verbose: bool,
+    report_md: str | None,
 ) -> None:
     """Analyze a PCAP file for agentic traffic patterns."""
     pcap_file = Path(pcap_path).resolve()
@@ -176,10 +183,27 @@ def analyze(
 
     # Phase 5: Alert generation
     console.print("\n[bold]Phase 5: Generating alerts...[/]")
+    from .alerting.pipeline import append_analysis_summary
+
     pipeline = AlertPipeline(cfg.alerts)
-    alerts = pipeline.process(cadence_results, rule_matches, threat_verdict)
+    alerts = pipeline.process(
+        cadence_results, rule_matches, threat_verdict, intent_chains=det_chains
+    )
 
     analysis_time = time.time() - analysis_start
+    if cfg.alerts.json_log_enabled:
+        append_analysis_summary(
+            cfg.alerts.json_log_path,
+            {
+                "target": str(pcap_file),
+                "status": "completed",
+                "flows_extracted": len(flows),
+                "total_packets": total_pkts,
+                "rule_matches": len(rule_matches),
+                "intent_chains": len(det_chains),
+                "alerts_generated": len(alerts),
+            },
+        )
 
     if alerts:
         console.print(f"  [bold red]{len(alerts)} alert(s) generated[/]")
@@ -187,6 +211,22 @@ def analyze(
             console.print(f"  Log: {cfg.alerts.json_log_path}")
     else:
         console.print("  [green]No alerts generated — traffic appears clean.[/]")
+
+    if report_md:
+        from .detection.report import render_markdown_report, write_markdown_report
+
+        md_content = render_markdown_report(
+            source=str(pcap_file),
+            total_flows=len(flows),
+            total_packets=total_pkts,
+            cadence_results=cadence_results,
+            rule_matches=rule_matches,
+            intent_chains=det_chains,
+            verdict=threat_verdict,
+            alerts_generated=len(alerts),
+        )
+        write_markdown_report(Path(report_md), md_content)
+        console.print(f"  Report: {report_md}")
 
     console.print(f"\n[bold]Analysis complete.[/] Total time: {analysis_time:.1f}s\n")
 
@@ -366,10 +406,13 @@ def monitor(
                 "Install with: pip install ebpf-sensors[/]"
             )
 
-    # Wire AlertPipeline (JSONL + webhook) and optional LLM threat analyzer
+    # Wire AlertPipeline (JSONL + webhook, default 60s live cooldown) and optional LLM threat analyzer
     from dataclasses import replace
 
-    alert_pipeline = AlertPipeline(replace(cfg.alerts, console_enabled=False))
+    live_cooldown = cfg.alerts.cooldown_seconds if cfg.alerts.cooldown_seconds > 0 else 60.0
+    alert_pipeline = AlertPipeline(
+        replace(cfg.alerts, console_enabled=False, cooldown_seconds=live_cooldown)
+    )
     threat_analyzer = None
     llm_client = None
     if not skip_llm:

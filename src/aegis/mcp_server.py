@@ -158,11 +158,14 @@ def _run_analyze(arguments: dict) -> dict:
         in (CadenceClassification.AGENT, CadenceClassification.MIXED)
     ]
 
-    # Phase 3: Rule evaluation
+    # Phase 3: Rule evaluation + deterministic intent correlation
+    from .detection.correlator import correlate_intent_chains
+
     engine = RuleEngine(
         rules_dir=cfg.rules.rules_dir, builtin_enabled=cfg.rules.builtin_enabled
     )
     rule_matches = engine.evaluate_all(cadence_results, flows)
+    intent_chains = correlate_intent_chains(cadence_results, flows)
 
     rule_match_data = [
         {
@@ -194,7 +197,10 @@ def _run_analyze(arguments: dict) -> dict:
     # Phase 5: Alerts
     pipeline = AlertPipeline(cfg.alerts)
     alerts = pipeline.process(
-        cadence_results, rule_matches, verdict if threat_data else None
+        cadence_results,
+        rule_matches,
+        verdict if threat_data else None,
+        intent_chains=intent_chains,
     )
 
     analysis_time = time.time() - analysis_start
@@ -206,6 +212,15 @@ def _run_analyze(arguments: dict) -> dict:
         "cadence_classification": cadence_summary,
         "suspicious_flows": len(suspicious),
         "rule_matches": rule_match_data,
+        "intent_chains": [
+            {
+                "chain_id": c.chain_id,
+                "attack_type": c.attack_type,
+                "confidence": c.confidence,
+                "steps": c.steps,
+            }
+            for c in intent_chains
+        ],
         "threat_verdict": threat_data,
         "alerts_generated": len(alerts),
         "analysis_time_seconds": round(analysis_time, 1),

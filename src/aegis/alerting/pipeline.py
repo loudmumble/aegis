@@ -201,6 +201,8 @@ class AlertPipeline:
         cadence_results: list[CadenceResult],
         rule_matches: list[RuleMatch],
         threat_verdict: ThreatVerdict | None = None,
+        process_names: dict[str, str] | None = None,
+        intent_chains: list[Any] | None = None,
     ) -> list[Alert]:
         """Process detection results into alerts and route to outputs."""
         alerts: list[Alert] = []
@@ -229,13 +231,15 @@ class AlertPipeline:
             if highest_severity > SEVERITY_ORDER.get(self.config.min_severity, 3):
                 continue
 
-            # Skip allowlisted flows
+            # Skip allowlisted flows (IP/CIDR, port, SNI, or eBPF process name)
             cadence = cadence_map.get(flow_key)
             server_name = getattr(cadence, "server_name", "") if cadence else ""
+            proc_name = (process_names or {}).get(flow_key, "")
             if is_allowlisted(
                 getattr(self.config, "allowlist", None),
                 flow_key,
                 server_name=server_name,
+                process_name=proc_name,
             ):
                 continue
 
@@ -302,6 +306,32 @@ class AlertPipeline:
                     )
                 )
 
+        # Emit high-severity alerts for correlated deterministic intent chains
+        if intent_chains:
+            min_sev = SEVERITY_ORDER.get(self.config.min_severity, 3)
+            if SEVERITY_ORDER["high"] <= min_sev:
+                for ch in intent_chains:
+                    self._alert_counter += 1
+                    now = datetime.now(timezone.utc)
+                    alert_id = f"AEGIS-{now.strftime('%Y%m%d')}-{self._alert_counter:04d}"
+                    steps = getattr(ch, "steps", []) or []
+                    ev = [
+                        str(s.get("action", ""))
+                        for s in steps
+                        if isinstance(s, dict) and s.get("action")
+                    ]
+                    alerts.append(
+                        Alert(
+                            alert_id=alert_id,
+                            timestamp=now.isoformat(),
+                            severity="high",
+                            title=f"Correlated Intent Chain: {getattr(ch, 'attack_type', 'unknown')}",
+                            description=f"Multi-flow correlation {getattr(ch, 'chain_id', '')} ({len(steps)} steps)",
+                            flow=str(getattr(ch, "chain_id", "multi-flow")),
+                            evidence=ev,
+                        )
+                    )
+
         # Route to outputs
         for alert in alerts:
             if self.config.console_enabled:
@@ -345,3 +375,22 @@ class AlertPipeline:
             )
         except Exception as e:
             logger.debug("Webhook delivery failed: %s", e)  # Best-effort delivery
+
+
+def append_analysis_summary(alert_log_path, summary: dict[str, Any]) -> None:
+    """Append an analysis summary JSON object to analyses.jsonl alongside alerts.jsonl (0600)."""
+    from pathlib import Path
+
+    if not alert_log_path or not isinstance(summary, dict):
+        return
+    p = Path(alert_log_path).parent / "analyses.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(p.parent, 0o700)
+    except OSError:
+        pass
+    doc = dict(summary)
+    doc.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
+    fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(json.dumps(doc) + "\n")

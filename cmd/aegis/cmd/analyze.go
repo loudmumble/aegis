@@ -16,6 +16,7 @@ var analyzePattern string
 var analyzeSkipLLM bool
 var analyzeConfigPath string
 var analyzeVerbose bool
+var analyzeReportMD string
 
 var analyzeCmd = &cobra.Command{
 	Use:   "analyze [PCAP_PATH]",
@@ -145,10 +146,32 @@ no PCAP_PATH is provided):
 			alertCfg := cfg.Alerts
 			alertCfg.ConsoleEnabled = false // CLI already renders formatted summary above
 			pipeline := alerting.NewAlertPipeline(alertCfg)
-			alerts = pipeline.Process(cadenceResults, ruleMatches, verdict)
+			alerts = pipeline.ProcessWithChains(cadenceResults, ruleMatches, verdict, intentChains)
 			if len(alerts) > 0 {
 				fmt.Fprintf(cmd.OutOrStdout(), "\nAlerts generated: %d\n", len(alerts))
 			}
+			if alertCfg.JSONLogEnabled && alertCfg.JSONLogPath != "" {
+				alerting.AppendAnalysisSummary(alertCfg.JSONLogPath, map[string]interface{}{
+					"target":           sourceLabel,
+					"status":           "completed",
+					"flows_extracted":  len(flows),
+					"total_packets":    totalPkts,
+					"suspicious_flows": len(suspicious),
+					"rule_matches":     len(ruleMatches),
+					"intent_chains":    len(intentChains),
+					"alerts_generated": len(alerts),
+				})
+			}
+		}
+
+		if analyzeReportMD != "" {
+			md := detection.RenderMarkdownReport(
+				sourceLabel, len(flows), totalPkts, cadenceResults, ruleMatches, intentChains, verdict, len(alerts),
+			)
+			if err := detection.WriteMarkdownReport(analyzeReportMD, md); err != nil {
+				return fmt.Errorf("writing markdown report: %w", err)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Report written: %s\n", analyzeReportMD)
 		}
 
 		if analyzeVerbose {
@@ -178,5 +201,6 @@ func init() {
 	analyzeCmd.Flags().BoolVar(&analyzeSkipLLM, "skip-llm", false, "Skip LLM threat analysis")
 	analyzeCmd.Flags().StringVarP(&analyzeConfigPath, "config", "c", "", "Path to aegis config YAML or JSON file")
 	analyzeCmd.Flags().BoolVarP(&analyzeVerbose, "verbose", "v", false, "Verbose output")
+	analyzeCmd.Flags().StringVar(&analyzeReportMD, "report-md", "", "Optional path to write a Markdown SOC incident report")
 	rootCmd.AddCommand(analyzeCmd)
 }

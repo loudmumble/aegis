@@ -254,9 +254,12 @@ class LiveCapture:
 
         self.stats.flows_analyzed += len(cadence_results)
 
-        # Rule evaluation
+        # Rule evaluation + deterministic multi-flow intent correlation
+        from ..detection.correlator import correlate_intent_chains
+
         rule_matches = self.rule_engine.evaluate_all(cadence_results, all_flows)
-        self.stats.alerts_generated += len(rule_matches)
+        intent_chains = correlate_intent_chains(cadence_results, all_flows)
+        self.stats.alerts_generated += len(rule_matches) + len(intent_chains)
 
         # Optional LLM threat analysis for suspicious flows
         threat_verdict = None
@@ -275,11 +278,24 @@ class LiveCapture:
                 except Exception:
                     logger.debug("Live LLM analysis failed", exc_info=True)
 
-        # Route through AlertPipeline (JSONL + webhook)
-        if self.alert_pipeline is not None and (rule_matches or threat_verdict):
+        # Map flow_key_str -> eBPF process name for allowlist.processes enforcement
+        proc_names: dict[str, str] = {}
+        for flow in all_flows:
+            fk_internal = self._flow_key_str(flow)
+            enr = cycle_enrichments.get(fk_internal)
+            if enr and enr.comm:
+                display_fk = f"{flow.key.src_ip}:{flow.key.src_port} → {flow.key.dst_ip}:{flow.key.dst_port} ({flow.key.protocol})"
+                proc_names[display_fk] = enr.comm
+
+        # Route through AlertPipeline (JSONL + webhook + allowlist.processes + intent chains)
+        if self.alert_pipeline is not None and (rule_matches or threat_verdict or intent_chains):
             try:
                 self.alert_pipeline.process(
-                    cadence_results, rule_matches, threat_verdict
+                    cadence_results,
+                    rule_matches,
+                    threat_verdict,
+                    process_names=proc_names,
+                    intent_chains=intent_chains,
                 )
             except Exception:
                 logger.debug("Live alert pipeline failed", exc_info=True)

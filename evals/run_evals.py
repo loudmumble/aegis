@@ -351,6 +351,48 @@ def eval_mcp_stdio_and_security(tmp: Path) -> None:
         pass
 
 
+def eval_report_md_and_siem_normalization(tmp: Path) -> None:
+    """Eval 6: --report-md SOC report, analyses.jsonl persistence, and ECS/CEF normalization."""
+    cfg_path = tmp / "eval6.yaml"
+    data_dir = tmp / "eval6_data"
+    alerts_path = data_dir / "alerts.jsonl"
+    report_path = tmp / "eval6_report.md"
+    pcap_path = tmp / "eval6_agent.pcap"
+
+    cfg_path.write_text(
+        f'alerts:\n  console_enabled: false\n  json_log_enabled: true\n  json_log_path: "{alerts_path}"\n  output_format: "cef"\n',
+        encoding="utf-8",
+    )
+
+    r_gen = run_cmd([str(GO_BIN), "generate", "-p", "agent", "-o", str(pcap_path)])
+    assert r_gen.returncode == 0 and pcap_path.is_file(), f"Go generate failed: {r_gen.stderr}"
+
+    r_an = run_cmd(
+        [str(GO_BIN), "analyze", str(pcap_path), "-c", str(cfg_path), "--skip-llm", "--report-md", str(report_path)]
+    )
+    assert r_an.returncode == 0, f"Go analyze --report-md failed: {r_an.stderr}"
+    assert report_path.is_file(), "Expected --report-md file to be created"
+    md = report_path.read_text(encoding="utf-8")
+    assert "# Aegis Incident Analysis Report" in md
+    assert "## Suspicious Flows" in md
+    assert "## Triggered Detection Rules" in md
+
+    analyses_path = data_dir / "analyses.jsonl"
+    assert analyses_path.is_file(), "Expected analyses.jsonl to be created alongside alerts.jsonl"
+
+    from aegis.web import _ANALYSES, load_analyses_from_jsonl, normalize_alert_line
+
+    _ANALYSES.clear()
+    loaded = load_analyses_from_jsonl(analyses_path)
+    assert loaded >= 1 and len(_ANALYSES) >= 1 and _ANALYSES[-1]["flows_extracted"] >= 1
+
+    # Verify CEF lines written by Go binary normalize cleanly in Python web ingestion
+    cef_lines = [ln for ln in alerts_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(cef_lines) >= 1 and cef_lines[0].startswith("CEF:0|")
+    normalized = normalize_alert_line(cef_lines[0])
+    assert normalized is not None and normalized["severity"] in ("low", "medium", "high", "critical")
+
+
 def main() -> int:
     if not GO_BIN.is_file():
         print(f"ERROR: Go binary not found at {GO_BIN}. Run `make build` first.", file=sys.stderr)
@@ -370,6 +412,7 @@ def main() -> int:
             ("Eval 3: Phantom Ingestion, ECS & Custom YAML Rules E2E", lambda: eval_phantom_and_custom_yaml_rules(tmp)),
             ("Eval 4: Config Env-Var Precedence (env > YAML)", lambda: eval_config_env_precedence(tmp)),
             ("Eval 5: MCP Stdio Protocol & Security Probes", lambda: eval_mcp_stdio_and_security(tmp)),
+            ("Eval 6: Markdown SOC Report, analyses.jsonl & CEF Normalization", lambda: eval_report_md_and_siem_normalization(tmp)),
         ]
         passed = 0
         for name, fn in evals:

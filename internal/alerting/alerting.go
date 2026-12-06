@@ -265,6 +265,11 @@ func NewAlertPipeline(cfg config.AlertConfig) *AlertPipeline {
 
 // Process processes detection results into alerts and routes to outputs.
 func (p *AlertPipeline) Process(cadenceResults []*detection.CadenceResult, ruleMatches []detection.RuleMatch, verdict *detection.ThreatVerdict) []Alert {
+	return p.ProcessWithChains(cadenceResults, ruleMatches, verdict, nil)
+}
+
+// ProcessWithChains processes detection results including deterministic multi-flow intent chains.
+func (p *AlertPipeline) ProcessWithChains(cadenceResults []*detection.CadenceResult, ruleMatches []detection.RuleMatch, verdict *detection.ThreatVerdict, intentChains []detection.IntentChain) []Alert {
 	var alerts []Alert
 
 	// Group rule matches by flow
@@ -407,6 +412,34 @@ func (p *AlertPipeline) Process(cadenceResults []*detection.CadenceResult, ruleM
 		}
 	}
 
+	// Emit high-severity alerts for correlated multi-flow intent chains
+	for _, ch := range intentChains {
+		minSev := severityRank(p.Config.MinSeverity, 3)
+		if severityRank("high", 1) > minSev {
+			continue
+		}
+		var ev []string
+		for _, step := range ch.Steps {
+			if act := step["action"]; act != "" {
+				ev = append(ev, act)
+			}
+		}
+		p.mu.Lock()
+		p.alertCounter++
+		counter := p.alertCounter
+		p.mu.Unlock()
+		now := time.Now().UTC()
+		alerts = append(alerts, Alert{
+			AlertID:     fmt.Sprintf("AEGIS-%s-%04d", now.Format("20060102"), counter),
+			Timestamp:   now.Format(time.RFC3339),
+			Severity:    "high",
+			Title:       "Correlated Intent Chain: " + ch.AttackType,
+			Description: fmt.Sprintf("Multi-flow correlation %s (%d steps, confidence %.0f%%)", ch.ChainID, len(ch.Steps), ch.Confidence*100),
+			Flow:        ch.ChainID,
+			Evidence:    ev,
+		})
+	}
+
 	// Route to outputs
 	for _, alert := range alerts {
 		if p.Config.ConsoleEnabled {
@@ -479,4 +512,29 @@ func (p *AlertPipeline) sendWebhook(alert Alert) {
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+}
+
+// AppendAnalysisSummary appends an analysis summary JSON object to analyses.jsonl
+// co-located in the same directory as alertLogPath (0600 permissions).
+func AppendAnalysisSummary(alertLogPath string, summary map[string]interface{}) {
+	if alertLogPath == "" || summary == nil {
+		return
+	}
+	dir := filepath.Dir(alertLogPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	analysesPath := filepath.Join(dir, "analyses.jsonl")
+	f, err := os.OpenFile(analysesPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if _, hasTS := summary["timestamp"]; !hasTS {
+		summary["timestamp"] = time.Now().UTC().Format(time.RFC3339)
+	}
+	if data, err := json.Marshal(summary); err == nil {
+		_, _ = f.Write(data)
+		_, _ = f.WriteString("\n")
+	}
 }

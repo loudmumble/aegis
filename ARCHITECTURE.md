@@ -2,87 +2,91 @@
 
 ## System Overview
 
-Aegis is designed as a passive network analysis pipeline that correlates packet timing metadata with LLM behavioral models.
+Aegis is a dual-runtime (**Go static binary** + **Python package**) passive network intrusion detection system designed to identify AI-driven and autonomous agentic attacks by their behavioral cadence, spectral periodicity, and cross-flow intent chains.
+
+- **Go Runtime (`cmd/aegis`, `internal/*`)**: Zero-CGO (`CGO_ENABLED=0`) static binary with pure-Go PCAP / `.pcapng` streaming, Linux `AF_PACKET` live capture, software packet filtering, full 5-phase detection pipeline, embedded web dashboard (`net/http`), Prometheus `/metrics`, SSE `/api/events`, and MCP stdio server.
+- **Python Runtime (`src/aegis/*`)**: Feature-parity implementation with Scapy PCAP/`.pcapng` & live capture, optional `ebpf-sensors` PID/process attribution (`--kernel-net`), optional `llama-cpp-python` embedded GGUF inference, FastAPI web dashboard, and MCP stdio server.
 
 ```text
-┌─────────────────────────────────────────────────────┐
-│                    AEGIS CORE                       │
-│                                                     │
-│  ┌────────────┐      ┌──────────────┐      ┌─────┐  │
-│  │   Capture  │      │    Cadence   │      │ LLM │  │
-│  │   Reader   ├─────►│    Analyzer  ├─────►│Pass │  │
-│  │  (Scapy)   │      │   (ITT/IAT)  │      │  1  │  │
-│  └────────────┘      └──────┬───────┘      └─────┘  │
-│                             │                 │     │
-│                             │                 ▼     │
-│                             │              ┌─────┐  │
-│                             └─────────────►│Alert│  │
-│                                            │Pipe │  │
-│                                            │line │  │
-│                                            └─────┘  │
-│                                               │     │
-│  ┌─────────────────────────────────────────┐  ▼     │
-│  │               OUTPUT                    │┌─────┐ │
-│  │  (Console, JSONL, Webhooks)             │┤ SIEM│ │
-│  └─────────────────────────────────────────┘└─────┘ │
-└─────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                                 AEGIS CORE                                   │
+│                                                                              │
+│  ┌──────────────────┐   ┌────────────────────┐   ┌────────────────────────┐  │
+│  │  Capture Layer   │   │  Cadence & Signal  │   │  Rule Engine &         │  │
+│  │  • PCAP/.pcapng  ├──►│  • Payload IATs    ├──►│  Intent Correlator     │  │
+│  │  • IPv4 & IPv6   │   │  • MTU Bulk Filter │   │  • 10 Built-in Rules   │  │
+│  │  • TLS SNI / DNS │   │  • ITT Fingerprint │   │  • Custom YAML/Phantom │  │
+│  │  • AF_PACKET/BPF │   │  • Rayleigh C2     │   │  • Deterministic Multi │  │
+│  └──────────────────┘   │  • Loop Detector   │   │    Flow Intent Chains  │  │
+│                         └─────────┬──────────┘   └───────────┬────────────┘  │
+│                                   │                          │               │
+│                                   ▼                          ▼               │
+│                         ┌────────────────────┐   ┌────────────────────────┐  │
+│                         │  Optional LLM Pass │──►│  Alert & Report Layer  │  │
+│                         │  (Ollama / GGUF)   │   │  • Allowlists/Cooldown │  │
+│                         └────────────────────┘   │  • JSONL / ECS / CEF   │  │
+│                                                  │  • Webhooks (SSRF-safe)│  │
+│                                                  │  • Markdown SOC Report │  │
+│                                                  └───────────┬────────────┘  │
+│                                                              │               │
+│  ┌───────────────────────────────────────────────────────────▼────────────┐  │
+│  │           OBSERVABILITY & CONTROL PLANE (`aegis serve` / `mcp`)        │  │
+│  │  • Hardened Web UI (Bearer Auth, CSP, XSS-safe)  • SSE `/api/events`   │  │
+│  │  • Live `alerts.jsonl` & `analyses.jsonl` Tail   • Prometheus `/metrics`│  │
+│  └────────────────────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## Component Descriptions
+## 5-Phase Detection Pipeline
 
-### `aegis.capture`
-The capture layer is responsible for ingesting network data.
-- **`FlowTracker`**: Groups packets into bidirectional flows using 5-tuple keys (src_ip, src_port, dst_ip, dst_port, protocol). It maintains state for active flows and extracts precise inter-arrival times (IATs).
-- **`PcapReader`**: Interface for reading raw PCAP files and feeding them to the `FlowTracker`.
+1. **Phase 1 — Flow Extraction (`internal/capture`, `aegis.capture`)**:
+   - Parses Ethernet, Linux SLL, and Raw IPv4/IPv6 frames from classic `.pcap`, `.pcapng`, or live sockets (`AF_PACKET` / Scapy).
+   - Groups packets into bidirectional 5-tuple flows (`src_ip, src_port, dst_ip, dst_port, protocol`).
+   - Extracts **payload-bearing IATs** (excluding zero-payload TCP control packets like pure ACKs, SYNs, FINs) so TCP noise cannot mask or distort agent timing.
+   - Passively extracts plaintext **TLS ClientHello SNI** and **DNS query hostnames** without decryption.
+   - In Python live mode (`--kernel-net`), enriches flows with kernel PID and process name (`comm`) via `ebpf-sensors`.
 
-### `aegis.detection.cadence`
-The core logic of Aegis. It analyzes the timing of server-to-client packets (which correspond to LLM token generation).
-- **Regularity Score**: Uses normalized entropy to measure how periodic the packet timing is. High regularity is a strong indicator of machine-generated output.
-- **Coefficient of Variation (CV)**: Calculates the ratio of standard deviation to mean IAT. LLM streams typically show very low CV compared to human terminal interaction.
-- **Model Fingerprinting**: Compares observed statistics against a library of `KNOWN_MODEL_PROFILES` (e.g., GPT-4o, Claude 3.5) to identify the model type.
+2. **Phase 2 — Cadence & Spectral Analysis (`internal/detection/cadence.go`, `aegis.detection.cadence`)**:
+   - **Regularity & CV**: Computes histogram entropy regularity and Coefficient of Variation (CV) over payload-bearing server-to-client IATs.
+   - **Bulk-Transfer MTU Filtering**: Tracks `mtu_ratio` (fraction of packets with payload ≥ 1300 bytes) to prevent bulk HTTPS/video downloads from triggering false positives.
+   - **ITT Model Fingerprinting**: Matches observed timing distributions against `KNOWN_MODEL_PROFILES` (GPT-4o, Claude, Llama, etc.).
+   - **Transition Detection**: Slides windows across a flow to detect mid-session human-to-agent handoffs.
+   - **C2 Beacon & Spectral Periodicity**: Combines lag autocorrelation with a **Rayleigh circular spectral test** (`spectral_peak_score`) to detect both regular and ±20% jittered C2 beacons.
+   - **Agentic Think-Stream-Act Loop Detector**: Identifies repeating prompt -> TTFT pause (0.15s–15s) -> tight token-streaming burst cycles (`agentic_loop_detected`, `agentic_loop_cycles`).
 
-### `aegis.detection.rules`
-A signature-like layer that evaluates high-level patterns across multiple flows.
-- **Built-in Rules**: 9 rules covering streaming cadence, handoff detection, and high-volume agent exfiltration.
-- **Custom Rules**: Supports YAML-based rule definitions with conditions for classification, confidence, IAT range, and duration.
+3. **Phase 3 — Rule Evaluation & Deterministic Intent Correlation (`internal/detection/rules.go`, `correlator.go`, `aegis.detection.*`)**:
+   - **10 Built-in Rules (`AEGIS-001`..`AEGIS-010`)**:
+     - `AEGIS-001`: Sustained LLM Agent Streaming Cadence
+     - `AEGIS-002`: High-Confidence AI Model Fingerprint Match
+     - `AEGIS-003`: Mid-Session Human-to-Agent Handoff
+     - `AEGIS-004`: Sub-Human Rapid Burst Cadence
+     - `AEGIS-005`: Sustained Automated Reconnaissance Burst
+     - `AEGIS-006`: Anomalous Multi-Modal Agent Activity
+     - `AEGIS-007`: High-Volume Agent Data Exfiltration
+     - `AEGIS-008`: Periodic C2 Beacon Heartbeat
+     - `AEGIS-009`: Jittered / Spectral Periodic C2 Beacon
+     - `AEGIS-010`: Autonomous Agentic Think-Stream-Act Loop
+   - **Custom & Phantom Rules**: Loads `.yaml`/`.yml`/`.json` rules from `rules_dir`; `aegis ingest-phantom` translates Phantom vulnerability findings into scoped custom YAML rules.
+   - **Deterministic Multi-Flow Intent Correlator**: Correlates suspicious LLM/agent flows (including known LLM API SNIs) with concurrent lateral movement (SSH/RDP/SMB), port scans, or high-volume egress from the same source host—producing structured `IntentChain` records even with `--skip-llm`.
 
-### `aegis.detection.analyzer`
-The LLM reasoning module. It takes the output of the cadence analysis and the raw flow metadata to build an attack narrative.
-- **Intent Chains**: Groups correlated actions into logical sequences (Recon, Lateral Movement, etc.).
-- **MITRE Mapping**: Identifies relevant ATT&CK techniques based on the observed cadence and flow volumes.
+4. **Phase 4 — Optional LLM Semantic Threat Analysis (`internal/llm`, `internal/detection/analyzer.go`, `aegis.llm`, `aegis.detection.analyzer`)**:
+   - Synthesizes suspicious flows, rule matches, and intent chains into a `ThreatVerdict` with severity, classification, summary, and recommended actions via Ollama or embedded GGUF.
 
-### `aegis.alerting`
-The `AlertPipeline` handles deduplication, severity prioritization, and output routing. It ensures that multiple rule hits on the same flow are collapsed into a single actionable alert.
+5. **Phase 5 — Alerting, Persistence & SOC Reporting (`internal/alerting`, `internal/detection/report.go`, `aegis.alerting`, `aegis.detection.report`)**:
+   - **Opt-In Allowlists**: Suppresses known benign traffic by CIDR, exact IP, port, TLS SNI/DNS hostname (with `*.suffix` wildcards), or eBPF process name (`comm`).
+   - **Deduplication & Cooldowns**: Collapses per-flow matches and enforces configurable per-`(flow, rule_id)` cooldown windows (defaulting to `60s` in live `monitor` mode).
+   - **SIEM Outputs**: Serializes alerts in native `jsonl`, Elastic Common Schema (`ecs` 8.11), or Common Event Format (`cef`) with owner-only `0600` file permissions.
+   - **Analysis History & SOC Reports**: Appends analysis summaries to `analyses.jsonl` (consumed by `aegis serve`) and optionally writes a structured Markdown incident report (`--report-md`) with `0600` permissions.
 
-## Data Flow
+## Web Dashboard, API & Security Controls
 
-1. **Extraction**: Packets are read and grouped into `NetworkFlow` objects.
-2. **Cadence Pass**: For every flow with >20 packets, the `CadenceAnalyzer` calculates statistical features and model matches.
-3. **Rule Pass**: The `RuleEngine` checks for specific triggers (e.g., human-to-agent transition).
-4. **Threat Pass**: Suspicious flows are synthesized into a prompt for the LLM to identify the "intent chain."
-5. **Alerting**: Detections are logged and forwarded to external handlers.
-
-## LLM Integration
-
-Aegis uses the **aegis-v2** model (primary) and **llama3.2:latest** (reasoning) to perform "semantic IDS" functions.
-
-- **Model Fingerprinting**: While initial fingerprinting is statistical, the LLM verifies the likelihood of a specific model being used for an attack.
-- **Intent Correlation**: The LLM is uniquely capable of understanding that a sequence of distinct flows (e.g., a port scan followed by a regular cadence shell) forms a single agentic campaign.
-
-## Extension Points
-
-- **Model Profiles**: Add new (mean, std) tuples to `KNOWN_MODEL_PROFILES` in `cadence.py` as new LLM versions are released.
-- **Rule Definitions**: Create new YAML files in `./aegis-data/rules/` to detect environment-specific agent behaviors.
-- **Alert Handlers**: Extend `pipeline.py` to support new outputs like Slack, Teams, or PagerDuty.
-
-## Performance Considerations
-
-- **Statistical Pre-filtering**: LLM reasoning is only triggered for flows that pass the statistical "agent-like" threshold, significantly reducing model costs and latency.
-- **NumPy Optimization**: All timing calculations are vectorized using NumPy for high-throughput PCAP processing.
-- **Stateless Analysis**: The core analyzer is stateless, allowing for easy parallelization across large capture files.
-
-## Dependencies
-
-- **scapy**: The industry standard for network packet manipulation and dissection.
-- **numpy**: Critical for fast statistical analysis of inter-arrival times.
-- **httpx**: Used for low-latency communication with the Ollama API.
+- **Hardened HTTP Server (`internal/api`, `aegis.web`)**:
+  - Defaults to `127.0.0.1:8080`, strict security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Content-Security-Policy`), same-origin CORS, and optional `AEGIS_API_TOKEN` Bearer authentication across `/api/*` and `/metrics`.
+  - Live-tails `alerts.jsonl` (auto-normalizing JSONL, ECS, and CEF lines) and `analyses.jsonl`, pushing real-time updates to the browser over SSE (`/api/events`) via authenticated `fetch()` streaming so bearer tokens never appear in URLs.
+  - Exposes Prometheus scrape metrics at `/metrics`.
+- **MCP Stdio Server (`internal/mcp`, `aegis.mcp_server`)**:
+  - Confines all `analyze` and `generate` file paths strictly within `AEGIS_WORKSPACE_DIR` (`./aegis-data` by default) to prevent path traversal.
+- **Input & Network Safety**:
+  - Strict BPF filter validation blocks `tcpdump` argument injection.
+  - Webhook URL validation blocks SSRF against private/loopback/link-local metadata endpoints (`169.254.169.254`, `127.0.0.1`, etc.).
+  - Configuration precedence is consistently `environment variables > YAML file > built-in defaults` across both Go and Python.

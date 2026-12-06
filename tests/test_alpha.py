@@ -2259,21 +2259,11 @@ class TestVoidLinkSimulation:
         matches = engine.evaluate(result, flow)
         rule_ids = [m.rule.id for m in matches]
 
-        if result.autocorrelation_peak >= 0.70:
-            assert "AEGIS-009" in rule_ids, (
-                f"AEGIS-009 should fire when autocorrelation={result.autocorrelation_peak:.3f} >= 0.70. "
-                f"Got rules: {rule_ids}"
-            )
-        else:
-            # Document the detection boundary — autocorrelation jitter
-            # prevents AEGIS-009 from firing, which is expected behavior
-            # at the edge of the detection envelope.
-            import warnings
-            warnings.warn(
-                f"VoidLink autocorrelation={result.autocorrelation_peak:.3f} < 0.70 threshold. "
-                f"AEGIS-009 did not fire — this documents the detection boundary.",
-                stacklevel=1,
-            )
+        assert "AEGIS-009" in rule_ids, (
+            f"AEGIS-009 should fire on VoidLink beacon via spectral periodicity "
+            f"(autocorr={result.autocorrelation_peak:.3f}, spectral={result.spectral_peak_score:.3f}). "
+            f"Got rules: {rule_ids}"
+        )
 
     def test_voidlink_fingerprint_match(self) -> None:
         """VoidLink aggressive flow should match the c2:voidlink-aggressive fingerprint."""
