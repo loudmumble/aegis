@@ -1,360 +1,251 @@
 # Aegis — Behavioral IDS for Agentic Attacks
 
-Detect AI-driven attacks by their behavioral cadence — catches what signature-based IDS miss. Aegis identifies the characteristic rhythms of LLM-generated traffic, enabling the detection of malicious autonomous agents before they can complete their plans.
+Aegis looks for AI-driven traffic by its timing. It reads packet captures (or captures live), groups packets into flows, and measures the rhythm of each flow's data packets. LLM token streams and automated callbacks tend to arrive at regular intervals, while human-driven sessions are bursty and irregular. Aegis never inspects payloads; it only uses packet timestamps, sizes and headers, so it works on encrypted traffic.
 
-## Key Features
+> **Scope and limits.** Aegis's detections are timing heuristics. They work on the synthetic traffic included here and on simple real captures, but they have not been validated against a labeled corpus of real agent traffic. The built-in "model fingerprints" are illustrative, uncalibrated profiles: a match means the timing is *consistent with* a profile, not that a specific model was identified. See [Accuracy and limitations](#accuracy-and-limitations).
 
-- **Cadence Analysis**: Measures Inter-Arrival Time (IAT) regularity to distinguish LLM-driven traffic from human interaction.
-- **ITT Fingerprinting**: Identifies the specific LLM model (GPT-4o, Claude, Llama, etc.) driving an encrypted stream by analyzing token generation rhythms.
-- **Transition Detection**: Automatically flags mid-session handoffs from human operators to AI agents.
-- **Rule-Based Engine**: Includes built-in rules for agentic behavior and supports custom YAML-based rule definitions.
-- **Intent Chain Analysis**: Uses LLM reasoning to correlate network flows into coherent "intent chains" (e.g., recon -> lateral movement -> exfil).
+## Features
 
-## Prerequisites
+- **pcap and pcapng analysis**: classic pcap (micro/nanosecond, either byte order) and pcapng; Ethernet, VLAN, Linux cooked capture (SLL/SLL2, i.e. `tcpdump -i any`), raw IP and BSD loopback framing; TCP and UDP over IPv4/IPv6.
+- **Cadence analysis** of server→client data packets: mean and spread of inter-arrival times (IAT), coefficient of variation (CV), a histogram regularity score, and arrival periodicity.
+- **Classification** of each flow as `agent`, `human`, `mixed` (a human→agent handoff inside one session) or `unknown`.
+- **Timing-profile matching** against LLM and C2 beacon profiles. The built-ins are placeholders; you can supply your own calibrated profiles.
+- **Rule engine**: 9 built-in rules plus custom YAML/JSON rules, which are validated when loaded.
+- **Optional LLM threat analysis** via Ollama. It runs only when suspicious flows are found and produces a verdict, intent chains and MITRE technique suggestions.
+- **Alerts**: one per flow (deduplicated across rules), sent to the console, a JSONL log and an optional webhook.
+- **Live monitoring** through `tcpdump`, with per-interval analysis, alert deduplication and optional retention of pcap segments that triggered alerts.
+- **Synthetic pcap generation** (`agent`, `human`, `mixed`, `beacon`) for testing.
+- **MCP stdio server** and a **read-only web dashboard**.
 
-- **Python 3.11+** (for source installs)
-- **libpcap** — required for live capture (`sudo apt install libpcap-dev` on Debian/Ubuntu, `brew install libpcap` on macOS)
-- **tcpdump** — required for the PCAP ring buffer (`--preserve` flag on `monitor`)
-- **Elevated privileges** — live capture (`aegis monitor`) requires `sudo` or `CAP_NET_RAW`
-- **Ollama** (optional) — needed for LLM threat analysis; install from [ollama.com](https://ollama.com)
-- **ebpf-sensors** (optional) — needed for `--kernel-net` PID attribution; install with `pip install ebpf-sensors`
+## Requirements
 
-The pre-built binary in `build/` has no Python or libpcap dependency.
+- **Go 1.24+** to build from source. The binary is a static, CGO-free build with no libpcap dependency.
+- **tcpdump**, only for `aegis monitor`. Live capture needs the privileges tcpdump needs (root or `CAP_NET_RAW`).
+- **Ollama** (optional) for LLM threat analysis. Without it, analysis continues with cadence and rules only.
 
 ## Installation
 
-A pre-built linux/amd64 binary is in `build/`. No Python required.
-
 ```bash
-# Use pre-built binary (no dependencies needed)
+make build            # produces build/aegis (linux, CGO disabled)
 ./build/aegis --help
 
-# Or install from source
-pip install -e .
-pip install -e ".[full]"   # with ML analysis suite (numpy, scikit-learn)
-
-# Or build a standalone binary yourself
-make build          # produces build/aegis
+# or
+go build -o aegis .
 ```
 
-## Quick Start
+A prebuilt linux/amd64 binary is committed at `build/aegis`. Rebuild it with `make build` after pulling changes.
 
-Analyze a network capture for agentic patterns:
+## Quick start
 
 ```bash
-aegis analyze /path/to/capture.pcap
+# Generate synthetic captures and analyze them
+aegis generate --pattern agent  --output agent.pcap
+aegis generate --pattern human  --output human.pcap
+aegis generate --pattern mixed  --output mixed.pcap
+aegis generate --pattern beacon --output beacon.pcap
+
+aegis analyze agent.pcap --skip-llm     # agent: AEGIS-001/002/006
+aegis analyze human.pcap --skip-llm     # human: no rules
+aegis analyze mixed.pcap --skip-llm     # mixed: AEGIS-003 (human→agent transition)
+aegis analyze beacon.pcap --skip-llm    # agent: AEGIS-008/009 (C2 beaconing)
+
+# Analyze your own capture with LLM threat analysis
+aegis analyze capture.pcapng -v
 ```
 
-Generate a synthetic PCAP with an agent-like cadence for testing:
+## What each command does (and what it writes)
 
-```bash
-aegis generate --pattern agent --output test_agent.pcap
-```
+| Command | Purpose | Side effects |
+|---|---|---|
+| `aegis analyze [PCAP]` | Full pipeline on a capture file. Without a file, analyzes an in-memory synthetic session chosen with `--pattern`. | Prints results; appends alerts to `alerts.json_log_path` and a summary line to `analyses.jsonl` in the same directory (default `./aegis-data/`); POSTs alerts to the webhook if enabled; sends flow statistics (no payloads) to Ollama when suspicious flows exist and `--skip-llm` is not set. |
+| `aegis generate` | Writes a synthetic pcap. | Creates `--output` (default `./aegis-data/test.pcap`). |
+| `aegis monitor` | Live capture with `tcpdump`, analyzed every `--interval` seconds. | Same alert/log/webhook/LLM effects as `analyze`; with `--preserve`, writes pcap segments to `--pcap-dir` and deletes the ones that raised no alerts. Runs `tcpdump` as a child process. |
+| `aegis rules` | Lists built-in and custom rules. | None. Custom rule files that fail validation are reported on stderr. |
+| `aegis config` | Prints the effective configuration (defaults, then file, then environment). | None. |
+| `aegis serve` | Read-only dashboard and REST API showing the alert and analysis logs. | Listens on `--addr` (default `127.0.0.1:8080`). No authentication. |
+| `aegis mcp` | MCP JSON-RPC server on stdio. | `analyze` writes nothing; `generate` writes a file only when `output` is given. |
+| `aegis version` | Prints the version. | None. |
 
-## Environment Variables
+## The analysis pipeline
 
-Aegis supports configuration via environment variables for deployment flexibility. Copy `.env.example` to `.env`:
+`aegis analyze` (and each `monitor` interval) runs five phases:
 
-```bash
-cp .env.example .env
-```
+1. **Flow extraction.** Packets are grouped into bidirectional flows by 5-tuple. The client is the side that sent the initial SYN. For flows whose start wasn't captured, the client is the side with the higher (ephemeral) port. Teardown packets stay with their flow, and idle flows expire after `capture.flow_timeout` seconds.
+2. **Cadence analysis.** Each flow with at least `cadence.min_packets_for_analysis` payload-carrying server→client packets is timed. If there are too few, Aegis falls back to payload packets in both directions. Pure ACKs and handshake packets are never timed. Metrics:
+   - **Mean/std IAT and CV** (std ÷ mean).
+   - **Regularity**: 1 minus the normalized entropy of the IAT histogram, using bucket width `max(cadence.iat_bucket_ms, 10% of the median IAT)`. A score of 1.0 means all gaps fall in one bucket. It is comparable across time scales.
+   - **Periodicity** (reported as `autocorrelation_peak`): peak autocorrelation of the binned packet-arrival signal around the median period. Fixed-interval streams and beacons score high, and Poisson-like human traffic scores near 0.
+   - **Transition detection**: a sliding window of `cadence.itt_window_size` IATs finds a switch from irregular timing (window CV > 0.5) to sustained regular timing (CV < 0.2). A detected transition classifies the flow as `mixed`.
+   - **Profile matching**: similarity to each LLM and C2 profile is `exp(-d²/4)`, where `d` is the distance of (mean, std) from the profile in units of the profile's std. A profile counts as a match at ≥ 0.5.
+3. **Rule evaluation.** All enabled rules are checked against each flow, and every condition in a rule must hold.
+4. **LLM threat analysis.** This phase runs only if at least one flow is `agent` or `mixed` and `--skip-llm` is not set. A summary of the suspicious flows' statistics goes to Ollama (`/api/chat`, model `ollama.model`), and the JSON reply is parsed into severity, classification, summary, intent chains, MITRE techniques and recommended actions. If Ollama is unreachable or the call fails, Aegis says so and the run continues.
+5. **Alerts.** Rule matches are grouped into one alert per flow at the highest matched severity, filtered by `alerts.min_severity`, and routed to the console, the JSONL log and the webhook. The LLM verdict, if there is one, is attached to each alert.
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OLLAMA_URL` | `http://localhost:11434` | Ollama LLM server endpoint |
-| `AEGIS_MODEL` | `aegis-v2` | Primary analysis model |
-| `AEGIS_REASONING_MODEL` | `llama3.2:latest` | Reasoning model for intent chain analysis |
+## Built-in rules
 
-Environment variables override YAML config values when set.
+| ID | Severity | Fires when |
+|---|---|---|
+| AEGIS-001 | medium | classification `agent`, confidence ≥ 0.6, mean IAT 15–80 ms, CV ≤ 0.3 |
+| AEGIS-002 | high | classification `agent`, confidence ≥ 0.8, an LLM profile matched |
+| AEGIS-003 | high | classification `mixed` with a detected human→agent transition |
+| AEGIS-004 | high | classification `agent`, confidence ≥ 0.6, duration ≥ 120 s, ≥ 200 packets |
+| AEGIS-005 | medium | regularity ≥ 0.9 and CV ≤ 0.1 |
+| AEGIS-006 | medium | an LLM profile matched with similarity ≥ 0.7 |
+| AEGIS-007 | critical | classification `agent`, confidence ≥ 0.6, ≥ 1,000,000 bytes total |
+| AEGIS-008 | high | mean IAT 0.5–10 s, CV ≤ 0.3, regularity ≥ 0.5 (C2 beaconing) |
+| AEGIS-009 | high | periodicity ≥ 0.5, mean IAT 0.5–10 s, CV ≤ 0.5 (periodic callbacks) |
+
+## Custom rules
+
+Put `*.yaml`, `*.yml` or `*.json` files in `rules.rules_dir` (default `./aegis-data/rules`). A file may hold a single rule or a list of rules. `enabled` defaults to `true`. A rule with a missing ID, an invalid severity, no conditions, an unknown condition name or a wrongly typed value is rejected and reported, not silently ignored. See [`examples/rules/example.yaml`](examples/rules/example.yaml).
+
+| Condition | Type | Meaning |
+|---|---|---|
+| `classification` | string | `agent`, `human`, `mixed` or `unknown` |
+| `min_confidence` | number | classification confidence ≥ value |
+| `mean_iat_range` | `[low, high]` | mean IAT (ms) within range |
+| `cv_max` | number | CV ≤ value |
+| `has_model_match` | bool | an LLM profile matched (≥ 0.5) |
+| `has_c2_match` | bool | a C2 profile matched (≥ 0.5) |
+| `model_confidence_min` | number | best LLM profile similarity ≥ value |
+| `transition_detected` | bool | human→agent transition detected |
+| `min_duration_seconds` | number | flow duration ≥ value |
+| `min_packets` | number | packets in the flow ≥ value |
+| `regularity_min` | number | regularity ≥ value |
+| `autocorrelation_min` | number | periodicity ≥ value |
+| `min_bytes` | number | bytes in both directions ≥ value |
+
+## Custom timing profiles
+
+Put `*.yaml`, `*.yml` or `*.json` files in `cadence.itt_profiles_dir` (default `./aegis-data/profiles`) with `llm:` and/or `c2:` maps of `{mean_ms, std_ms}`. Profiles with the same name override the built-ins. Measure values from your own captures with `aegis analyze capture.pcap -v`. See [`examples/profiles/example.yaml`](examples/profiles/example.yaml).
 
 ## Configuration
 
-Aegis uses a YAML configuration file to manage detection thresholds and capture settings.
+Settings come from built-in defaults, then the file given with `-c` (YAML, or JSON since JSON is valid YAML), then environment variables. **Environment variables win.** Unknown keys and invalid values are rejected with an error. `aegis config -c file.yaml` prints the result. A complete example is in [`examples/aegis.yaml`](examples/aegis.yaml).
 
-By default, Aegis runs with built-in defaults and no config file is required. Pass a config file with `-c /path/to/config.yaml` on any command that supports it.
+| Variable | Overrides | Default |
+|---|---|---|
+| `OLLAMA_URL` | `ollama.base_url` | `http://localhost:11434` |
+| `AEGIS_MODEL` | `ollama.model` | `aegis-v2` (a custom model name; set it to a model you have pulled) |
 
-```yaml
-ollama:
-  base_url: "http://localhost:11434"
-  model: "llama3.2:latest"
+Aegis does not load `.env` files. To use `.env.example`, export it with `set -a; . ./.env; set +a`.
 
-cadence:
-  agent_regularity_threshold: 0.85
-  human_jitter_threshold: 0.15
-  min_packets_for_analysis: 20
+| Key | Default | Description |
+|---|---|---|
+| `ollama.base_url` | `http://localhost:11434` | Ollama server |
+| `ollama.model` | `aegis-v2` | Model used for threat analysis |
+| `ollama.temperature` | `0.1` | Sampling temperature |
+| `ollama.timeout` | `120` | Request timeout (s) |
+| `ollama.max_tokens` | `4096` | `num_predict` for the response |
+| `capture.interface` | `any` | Default `monitor` interface |
+| `capture.bpf_filter` | `tcp` | Default `monitor` BPF filter |
+| `capture.snap_length` | `96` | Bytes captured per packet by `monitor` (headers are enough for timing) |
+| `capture.flow_timeout` | `30.0` | Idle seconds before a flow is closed |
+| `capture.pcap_dir` | `./aegis-data/pcap` | `monitor --preserve` writes to `<pcap_dir>/live` |
+| `cadence.min_packets_for_analysis` | `20` | Minimum timed packets per flow |
+| `cadence.iat_bucket_ms` | `5.0` | Minimum histogram bucket width for regularity |
+| `cadence.human_jitter_threshold` | `0.15` | CV below which timing counts as suspiciously regular |
+| `cadence.agent_regularity_threshold` | `0.70` | Regularity at or above which a flow scores as agent-like |
+| `cadence.itt_window_size` | `50` | Sliding-window size for transition detection |
+| `cadence.itt_profiles_dir` | `./aegis-data/profiles` | Custom timing profiles |
+| `rules.rules_dir` | `./aegis-data/rules` | Custom rules |
+| `rules.builtin_enabled` | `true` | Load the 9 built-in rules |
+| `alerts.console_enabled` | `true` | Print alerts |
+| `alerts.json_log_enabled` | `true` | Append alerts to the JSONL log (and analysis records to `analyses.jsonl`) |
+| `alerts.json_log_path` | `./aegis-data/alerts.jsonl` | Alert log path |
+| `alerts.webhook_enabled` | `false` | POST each alert as JSON |
+| `alerts.webhook_url` | `""` | Webhook URL (required when enabled) |
+| `alerts.min_severity` | `low` | `critical`, `high`, `medium`, `low` or `info` |
 
-alerts:
-  json_log_path: "./aegis-data/alerts.jsonl"
-  webhook_enabled: false
-```
+## CLI reference
 
-### Full Configuration Reference
+### `aegis analyze [PCAP_PATH]`
 
-#### `ollama` section
+| Flag | Default | Description |
+|---|---|---|
+| `-c, --config` | none | Config file |
+| `-p, --pattern` | `agent` | Synthetic pattern when no `PCAP_PATH` is given (`agent`, `human`, `mixed`, `beacon`) |
+| `--skip-llm` | `false` | Skip the LLM phase |
+| `-v, --verbose` | `false` | Per-flow metrics and evidence, plus a JSON summary |
+| `--json` | `false` | Print only the JSON summary on stdout |
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `base_url` | string | `http://localhost:11434` | Ollama server URL |
-| `model` | string | `aegis-v2` | Primary model for threat analysis |
-| `reasoning_model` | string | `llama3.2:latest` | Model used for intent chain reasoning |
-| `temperature` | float | `0.1` | Sampling temperature (lower = more deterministic) |
-| `timeout` | int | `120` | Request timeout in seconds |
-| `max_tokens` | int | `4096` | Maximum tokens per LLM response |
-
-#### `llm` section
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `backend` | string | `auto` | LLM backend: `auto`, `embedded`, or `ollama`. `auto` tries embedded first, falls back to Ollama |
-
-#### `llm.embedded` section
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `model_path` | string | `""` | Path to GGUF model file. Auto-discovered if empty |
-| `n_ctx` | int | `2048` | Context window size in tokens |
-| `n_threads` | int | `0` | CPU threads to use. `0` = auto-detect |
-| `n_gpu_layers` | int | `0` | Layers to offload to GPU. `0` = CPU only, `-1` = all layers |
-| `verbose` | bool | `false` | Enable llama.cpp verbose logging |
-
-#### `capture` section
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `interface` | string | `any` | Network interface for live capture |
-| `bpf_filter` | string | `tcp` | BPF filter expression applied to captured packets |
-| `snap_length` | int | `96` | Bytes captured per packet (header only is sufficient for timing) |
-| `ring_buffer_size` | int | `10000` | In-memory packet ring buffer size |
-| `flow_timeout` | float | `30.0` | Seconds of inactivity before a flow is considered closed |
-| `pcap_dir` | path | `./aegis-data/pcap` | Directory for PCAP ring buffer segments |
-
-#### `cadence` section
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `min_packets_for_analysis` | int | `20` | Minimum packets in a flow before cadence analysis runs |
-| `iat_bucket_ms` | float | `5.0` | Histogram bucket width in milliseconds for IAT distribution |
-| `human_jitter_threshold` | float | `0.15` | Coefficient of variation below which traffic is flagged as suspiciously regular |
-| `agent_regularity_threshold` | float | `0.85` | Regularity score above which a flow is classified as agent-driven |
-| `itt_window_size` | int | `50` | Sliding window size for ITT fingerprint matching |
-| `itt_profiles_dir` | path | `./aegis-data/profiles` | Directory containing ITT model fingerprint profiles |
-| `baseline_window_seconds` | float | `300.0` | Rolling window for behavioral baseline (5 minutes) |
-| `anomaly_sensitivity` | float | `2.0` | Standard deviations from baseline before anomaly is flagged |
-
-#### `rules` section
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `rules_dir` | path | `./aegis-data/rules` | Directory for custom YAML rule files |
-| `builtin_enabled` | bool | `true` | Load built-in detection rules |
-
-#### `alerts` section
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `console_enabled` | bool | `true` | Print alerts to stdout |
-| `json_log_enabled` | bool | `true` | Write alerts to JSONL log file |
-| `json_log_path` | path | `./aegis-data/alerts.jsonl` | Path for the JSONL alert log |
-| `webhook_url` | string | `""` | HTTP endpoint for webhook alert delivery |
-| `webhook_enabled` | bool | `false` | Enable webhook delivery |
-| `min_severity` | string | `low` | Minimum severity to alert on: `low`, `medium`, `high`, `critical` |
-
-## Architecture
-
-Aegis is designed as a passive network analysis pipeline that correlates packet timing metadata with LLM behavioral models. For more details, see [ARCHITECTURE.md](ARCHITECTURE.md).
-
-## CLI Reference
-
-| Command | Description |
-|---------|-------------|
-| `aegis analyze` | Analyze a PCAP file for agentic traffic patterns |
-| `aegis generate` | Generate synthetic PCAP for testing cadence detection |
-| `aegis rules` | List all built-in and custom detection rules |
-| `aegis monitor` | Live network monitoring for agentic traffic patterns |
-
-### `aegis analyze`
-
-```
-aegis analyze [OPTIONS] PCAP_PATH
-```
-
-Runs the full 5-phase analysis pipeline on a PCAP file: flow extraction, cadence analysis, rule evaluation, LLM threat analysis, and alert generation.
-
-| Flag | Short | Type | Default | Description |
-|------|-------|------|---------|-------------|
-| `--config` | `-c` | path | none | Path to aegis config YAML file |
-| `--skip-llm` | | flag | `false` | Skip LLM threat analysis; runs cadence and rules only |
-| `--verbose` | `-v` | flag | `false` | Enable verbose output |
+Passing both `PCAP_PATH` and `--pattern` is an error. A missing or unreadable file is an error; Aegis never falls back to synthetic data.
 
 ### `aegis generate`
 
-```
-aegis generate [OPTIONS]
-```
+| Flag | Default | Description |
+|---|---|---|
+| `-p, --pattern` | `agent` | `agent` (server data every ~45 ms ± 3 ms), `human` (think time with exponential mean 2 s, 50 ms–2 s response delay), `mixed` (50 human exchanges, then agent streaming), `beacon` (callback every 5 s ± 10%) |
+| `-o, --output` | `./aegis-data/test.pcap` | Output file |
+| `--seed` | `42` | RNG seed; output is deterministic per seed |
 
-Generates a synthetic PCAP file with a controlled traffic pattern. Useful for validating detection rules and tuning thresholds before deploying against real traffic.
-
-| Flag | Short | Type | Default | Description |
-|------|-------|------|---------|-------------|
-| `--pattern` | `-p` | choice | `agent` | Traffic pattern to simulate: `agent`, `human`, or `mixed` |
-| `--output` | `-o` | path | `./aegis-data/test.pcap` | Output PCAP file path |
-
-### `aegis rules`
-
-```
-aegis rules [OPTIONS]
-```
-
-Lists all loaded detection rules with their ID, name, severity, tags, and enabled status.
-
-| Flag | Short | Type | Default | Description |
-|------|-------|------|---------|-------------|
-| `--config` | `-c` | path | none | Path to aegis config YAML file |
+Each file holds one TCP session (handshake, data, delayed ACKs, FIN teardown) as Ethernet/IPv4/TCP with zero-filled payloads.
 
 ### `aegis monitor`
 
-```
-sudo aegis monitor [OPTIONS]
-```
-
-Captures packets in real-time and runs cadence analysis and rule evaluation on a rolling interval. Requires elevated privileges for raw packet capture on most systems.
-
-| Flag | Short | Type | Default | Description |
-|------|-------|------|---------|-------------|
-| `--interface` | `-i` | string | `any` | Network interface to capture on |
-| `--filter` | `-f` | string | `tcp` | BPF filter expression |
-| `--interval` | | float | `10.0` | Analysis interval in seconds |
-| `--config` | `-c` | path | none | Path to aegis config YAML file |
-| `--skip-llm` | | flag | `false` | Skip LLM threat analysis |
-| `--verbose` | `-v` | flag | `false` | Enable verbose output |
-| `--pcap-dir` | | path | `./aegis-data/pcap/live` | Directory for PCAP ring buffer segments |
-| `--preserve` | | flag | `false` | Enable PCAP ring buffer (requires tcpdump) |
-| `--kernel-net` | | flag | `false` | Enable eBPF kernel network monitoring for PID attribution (requires ebpf-sensors) |
-
-## Workflows
-
-### Analyze a capture end-to-end
-
-The most common path: point Aegis at a PCAP and let it run all phases.
-
 ```bash
-# Full analysis with LLM threat reasoning
-aegis analyze suspicious_traffic.pcap
-
-# Fast analysis without LLM (cadence + rules only)
-aegis analyze suspicious_traffic.pcap --skip-llm
-
-# With a custom config and verbose output
-aegis analyze suspicious_traffic.pcap -c aegis.yaml -v
-```
-
-### Generate, analyze, and tune
-
-Use synthetic PCAPs to validate your detection setup before going live.
-
-```bash
-# 1. Generate a synthetic agent-pattern PCAP
-aegis generate --pattern agent --output test_agent.pcap
-
-# 2. Analyze it to confirm detection fires
-aegis analyze test_agent.pcap --skip-llm
-
-# 3. Generate a human-pattern PCAP to check for false positives
-aegis generate --pattern human --output test_human.pcap
-aegis analyze test_human.pcap --skip-llm
-
-# 4. Generate a mixed-pattern PCAP to test transition detection
-aegis generate --pattern mixed --output test_mixed.pcap
-aegis analyze test_mixed.pcap
-```
-
-### Review loaded rules
-
-Before deploying, confirm which rules are active and what they cover.
-
-```bash
-# List all rules with default config
-aegis rules
-
-# List rules from a specific config (custom rules dir)
-aegis rules -c aegis.yaml
-```
-
-### Live monitoring
-
-Run Aegis on a production interface. Use `--preserve` to keep PCAP segments for any intervals that trigger alerts.
-
-```bash
-# Monitor all TCP traffic on eth0, analyze every 30 seconds
 sudo aegis monitor -i eth0 --interval 30
-
-# Monitor with PCAP ring buffer so you can replay flagged intervals
 sudo aegis monitor -i eth0 --interval 30 --preserve --pcap-dir /var/log/aegis/pcap
-
-# Monitor with eBPF PID attribution (requires ebpf-sensors)
-sudo aegis monitor -i eth0 --kernel-net
-
-# Skip LLM for low-latency alerting on resource-constrained hosts
 sudo aegis monitor -i eth0 --skip-llm --interval 5
 ```
 
-### Analyze -> Review -> Generate Rules pipeline
+| Flag | Default | Description |
+|---|---|---|
+| `-i, --interface` | `capture.interface` | Interface passed to tcpdump |
+| `-f, --filter` | `capture.bpf_filter` | BPF filter passed to tcpdump |
+| `--interval` | `10` | Seconds between analyses |
+| `-c, --config` | none | Config file |
+| `--skip-llm` | `false` | Skip the LLM phase |
+| `-v, --verbose` | `false` | Also print the LLM status for each interval |
+| `--preserve` | `false` | Keep the pcap segment of each interval that raised a new alert and delete the rest |
+| `--pcap-dir` | `<capture.pcap_dir>/live` | Where segments go |
 
-A typical workflow when investigating a new attack pattern:
+Aegis runs `tcpdump -i IF -n -U -w - -s SNAPLEN FILTER` and reads the pcap stream. Each interval analyzes the active flows and those that finished since the last interval. Each (flow, rule) pair alerts only once. Active flows keep their most recent 5,000 packets. Preserved segments use `capture.snap_length`, so they hold headers only by default. Ctrl-C (or SIGTERM) runs a final analysis and stops tcpdump.
 
-```bash
-# 1. Capture traffic from a suspected agent (or use a red team PCAP)
-aegis analyze red_team_capture.pcap -v > analysis.txt
+### `aegis serve`
 
-# 2. Review the alert log to understand what fired
-cat ./aegis-data/alerts.jsonl | python3 -m json.tool | less
+A read-only dashboard (`/`) and JSON API (`/health`, `/api/alerts?limit=N`, `/api/rules`, `/api/analyses`, `/api/stats`). It re-reads the alert log and `analyses.jsonl` (the last 5,000 records of each) on every request, so it shows what `analyze` and `monitor` write. Only GET and HEAD are allowed, and no CORS headers are sent. There is no authentication, so keep the default loopback address unless the network is trusted.
 
-# 3. Check which built-in rules matched
-aegis rules
+### `aegis mcp`
 
-# 4. Write a custom rule in ./aegis-data/rules/my_rule.yaml
-#    (see ARCHITECTURE.md for rule schema)
+An MCP server (protocol `2024-11-05`) on stdio with three tools:
 
-# 5. Re-analyze with the new rule to confirm it fires
-aegis analyze red_team_capture.pcap --skip-llm
+- `analyze`: `pcap_path` (or `pattern`), `skip_llm` (default `true`), `config_path`. Returns the full JSON summary and does not write alert logs.
+- `generate`: `pattern`, `seed`, `output` (optional; a file is written only if given).
+- `rules`: `config_path`. Returns the built-in and custom rules plus any load errors.
 
-# 6. Validate the rule doesn't fire on clean traffic
-aegis generate --pattern human --output clean.pcap
-aegis analyze clean.pcap --skip-llm
-```
+`smithery.yaml` launches `./build/aegis mcp` with `OLLAMA_URL` and `AEGIS_MODEL` taken from the Smithery config.
+
+## Accuracy and limitations
+
+- **Validation.** Across 200 seeds per pattern, the bundled synthetic generator is classified correctly every time (agent, human, mixed, beacon). That only shows the code does what it describes; synthetic traffic is far cleaner than real traffic. Measure false-positive and false-negative rates on your own labeled captures before relying on the alerts.
+- **Model fingerprints are not identification.** The built-in LLM and C2 profiles are placeholder numbers, and their ranges overlap heavily. Real inter-packet timing also depends on TLS record batching, server buffering, HTTP/2 multiplexing and network jitter. Use custom profiles measured from your own environment.
+- **One packet is not one token.** Servers often coalesce several tokens per TLS record, or split one across several. Regular cadence is still a useful signal, but absolute rates differ between providers and setups.
+- **Transition detection** needs at least 2 × `itt_window_size` timed packets (100 by default).
+- **Encrypted, multiplexed or pooled connections** (HTTP/2, QUIC, connection reuse) mix many requests into one flow. UDP/QUIC flows have no handshake, so Aegis guesses client and server roles from port numbers. Expect noise.
+- **The LLM verdict is advisory.** It is generated from the statistics only and never changes rule severities.
 
 ## Testing
 
-Aegis uses pytest. The test suite covers cadence analysis, rule evaluation, flow tracking, alert pipeline, and CLI behavior.
-
 ```bash
-# Install test dependencies
-pip install -e ".[dev]"
-
-# Run the full test suite
-pytest
-
-# Run with verbose output
-pytest -v
-
-# Run a specific test module
-pytest tests/test_cadence.py -v
+make test        # go test ./cmd/... ./internal/...
+go test -race ./...
 ```
 
-The full suite has **178 tests**, all of which should pass on a clean install. If any fail, check that libpcap is installed and that you're running Python 3.11 or later.
+The tests cover pcap/pcapng parsing across link types, pcap round-trips, flow direction, cadence metrics, classification of all four synthetic patterns across many seeds, rule loading and validation, config precedence and validation, the alert pipeline, LLM integration (fake Ollama), the monitor's dedup and segment retention, the dashboard API, MCP and every CLI command. Tests that write files use temporary directories.
 
-## Integration
+## Legacy Python proof of concept
 
-Aegis can ingest vulnerability findings from **Phantom** to automatically update its detection rules, creating a dynamic defense loop against newly discovered attack vectors.
+`src/aegis/`, `tests/` and `pyproject.toml` contain the original Python proof of concept. It is no longer maintained, and this README describes only the Go implementation.
 
-## Related Projects
+## Related projects
 
-- **[de-voidlink](https://github.com/loudmumble/de-voidlink)** — Adversary simulation framework used to validate Aegis detection rules
-- **[ebpf-sensors](https://github.com/loudmumble/ebpf-sensors)** — Shared eBPF kernel sensor framework
+- **[de-voidlink](https://github.com/loudmumble/de-voidlink)**: adversary simulation framework
+- **[ebpf-sensors](https://github.com/loudmumble/ebpf-sensors)**: shared eBPF kernel sensor framework (not used by the Go implementation)
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
 
 ---
 

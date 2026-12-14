@@ -42,7 +42,7 @@ func NewClient(cfg config.OllamaConfig) *Client {
 }
 
 func (c *Client) checkAvailability() {
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Get(c.Config.BaseURL + "/api/tags")
 	if err != nil {
 		c.available = false
@@ -60,7 +60,7 @@ func (c *Client) IsAvailable() bool {
 // Generate sends a prompt to the LLM and returns the response.
 func (c *Client) Generate(prompt, system, model string, timeout, maxTokens int) (*Response, error) {
 	if !c.available {
-		return nil, fmt.Errorf("Ollama not available at %s", c.Config.BaseURL)
+		return nil, fmt.Errorf("ollama not available at %s", c.Config.BaseURL)
 	}
 
 	if model == "" {
@@ -109,7 +109,7 @@ func (c *Client) Generate(prompt, system, model string, timeout, maxTokens int) 
 	}
 
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("Ollama returned status %d: %s", resp.StatusCode, string(respBody))
+		return nil, fmt.Errorf("ollama returned status %d for model %q: %s", resp.StatusCode, model, truncate(string(respBody), 300))
 	}
 
 	var result map[string]interface{}
@@ -148,15 +148,10 @@ func (c *Client) GenerateJSON(prompt, system, model string) (map[string]interfac
 	return parseJSON(resp.Content)
 }
 
-// Reason uses the reasoning model.
-func (c *Client) Reason(prompt, system string) (*Response, error) {
-	return c.Generate(prompt, system, c.Config.ReasoningModel, 0, 0)
-}
-
 // ListModels returns available models.
 func (c *Client) ListModels() ([]map[string]interface{}, error) {
 	if !c.available {
-		return nil, fmt.Errorf("Ollama not available")
+		return nil, fmt.Errorf("ollama not available at %s", c.Config.BaseURL)
 	}
 
 	resp, err := c.httpClient.Get(c.Config.BaseURL + "/api/tags")

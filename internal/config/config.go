@@ -1,78 +1,88 @@
 // Package config provides configuration management for Aegis IDS.
+//
+// Configuration is loaded from built-in defaults, then an optional YAML (or
+// JSON, which is valid YAML) file, then environment variables, in that order:
+// environment variables win over the file.
 package config
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Environment variable names that override config values.
+const (
+	EnvOllamaURL = "OLLAMA_URL"
+	EnvModel     = "AEGIS_MODEL"
 )
 
 // OllamaConfig holds Ollama LLM endpoint settings.
 type OllamaConfig struct {
-	BaseURL        string  `json:"base_url"`
-	Model          string  `json:"model"`
-	ReasoningModel string  `json:"reasoning_model"`
-	Temperature    float64 `json:"temperature"`
-	Timeout        int     `json:"timeout"`
-	MaxTokens      int     `json:"max_tokens"`
+	BaseURL     string  `json:"base_url" yaml:"base_url"`
+	Model       string  `json:"model" yaml:"model"`
+	Temperature float64 `json:"temperature" yaml:"temperature"`
+	Timeout     int     `json:"timeout" yaml:"timeout"`
+	MaxTokens   int     `json:"max_tokens" yaml:"max_tokens"`
 }
 
-// DefaultOllamaConfig returns an OllamaConfig with sensible defaults.
+// DefaultOllamaConfig returns an OllamaConfig with defaults, with environment
+// overrides applied.
 func DefaultOllamaConfig() OllamaConfig {
-	baseURL := os.Getenv("OLLAMA_URL")
-	if baseURL == "" {
-		baseURL = "http://localhost:11434"
+	cfg := OllamaConfig{
+		BaseURL:     "http://localhost:11434",
+		Model:       "aegis-v2",
+		Temperature: 0.1,
+		Timeout:     120,
+		MaxTokens:   4096,
 	}
-	model := os.Getenv("AEGIS_MODEL")
-	if model == "" {
-		model = "aegis-v2"
+	cfg.applyEnv()
+	return cfg
+}
+
+func (o *OllamaConfig) applyEnv() {
+	if v := os.Getenv(EnvOllamaURL); v != "" {
+		o.BaseURL = v
 	}
-	reasoning := os.Getenv("AEGIS_REASONING_MODEL")
-	if reasoning == "" {
-		reasoning = "llama3.2:latest"
-	}
-	return OllamaConfig{
-		BaseURL:        baseURL,
-		Model:          model,
-		ReasoningModel: reasoning,
-		Temperature:    0.1,
-		Timeout:        120,
-		MaxTokens:      4096,
+	if v := os.Getenv(EnvModel); v != "" {
+		o.Model = v
 	}
 }
 
-// CaptureConfig controls packet capture behavior.
+// CaptureConfig controls packet capture and flow tracking.
 type CaptureConfig struct {
-	Interface      string  `json:"interface"`
-	BPFFilter      string  `json:"bpf_filter"`
-	SnapLength     int     `json:"snap_length"`
-	RingBufferSize int     `json:"ring_buffer_size"`
-	FlowTimeout    float64 `json:"flow_timeout"`
-	PcapDir        string  `json:"pcap_dir"`
+	Interface   string  `json:"interface" yaml:"interface"`
+	BPFFilter   string  `json:"bpf_filter" yaml:"bpf_filter"`
+	SnapLength  int     `json:"snap_length" yaml:"snap_length"`
+	FlowTimeout float64 `json:"flow_timeout" yaml:"flow_timeout"`
+	PcapDir     string  `json:"pcap_dir" yaml:"pcap_dir"`
 }
 
 // DefaultCaptureConfig returns a CaptureConfig with sensible defaults.
 func DefaultCaptureConfig() CaptureConfig {
 	return CaptureConfig{
-		Interface:      "any",
-		BPFFilter:      "tcp",
-		SnapLength:     96,
-		RingBufferSize: 10000,
-		FlowTimeout:    30.0,
-		PcapDir:        "./aegis-data/pcap",
+		Interface:   "any",
+		BPFFilter:   "tcp",
+		SnapLength:  96,
+		FlowTimeout: 30.0,
+		PcapDir:     "./aegis-data/pcap",
 	}
 }
 
 // CadenceConfig controls cadence analysis parameters.
 type CadenceConfig struct {
-	MinPacketsForAnalysis    int     `json:"min_packets_for_analysis"`
-	IATBucketMs              float64 `json:"iat_bucket_ms"`
-	HumanJitterThreshold     float64 `json:"human_jitter_threshold"`
-	AgentRegularityThreshold float64 `json:"agent_regularity_threshold"`
-	ITTWindowSize            int     `json:"itt_window_size"`
-	ITTProfilesDir           string  `json:"itt_profiles_dir"`
-	BaselineWindowSeconds    float64 `json:"baseline_window_seconds"`
-	AnomalySensitivity       float64 `json:"anomaly_sensitivity"`
+	MinPacketsForAnalysis    int     `json:"min_packets_for_analysis" yaml:"min_packets_for_analysis"`
+	IATBucketMs              float64 `json:"iat_bucket_ms" yaml:"iat_bucket_ms"`
+	HumanJitterThreshold     float64 `json:"human_jitter_threshold" yaml:"human_jitter_threshold"`
+	AgentRegularityThreshold float64 `json:"agent_regularity_threshold" yaml:"agent_regularity_threshold"`
+	ITTWindowSize            int     `json:"itt_window_size" yaml:"itt_window_size"`
+	ITTProfilesDir           string  `json:"itt_profiles_dir" yaml:"itt_profiles_dir"`
 }
 
 // DefaultCadenceConfig returns a CadenceConfig with sensible defaults.
@@ -81,18 +91,16 @@ func DefaultCadenceConfig() CadenceConfig {
 		MinPacketsForAnalysis:    20,
 		IATBucketMs:              5.0,
 		HumanJitterThreshold:     0.15,
-		AgentRegularityThreshold: 0.85,
+		AgentRegularityThreshold: 0.70,
 		ITTWindowSize:            50,
 		ITTProfilesDir:           "./aegis-data/profiles",
-		BaselineWindowSeconds:    300.0,
-		AnomalySensitivity:       2.0,
 	}
 }
 
 // RulesConfig controls detection rule loading.
 type RulesConfig struct {
-	RulesDir       string `json:"rules_dir"`
-	BuiltinEnabled bool   `json:"builtin_enabled"`
+	RulesDir       string `json:"rules_dir" yaml:"rules_dir"`
+	BuiltinEnabled bool   `json:"builtin_enabled" yaml:"builtin_enabled"`
 }
 
 // DefaultRulesConfig returns a RulesConfig with sensible defaults.
@@ -105,12 +113,12 @@ func DefaultRulesConfig() RulesConfig {
 
 // AlertConfig controls alert routing and output.
 type AlertConfig struct {
-	ConsoleEnabled bool   `json:"console_enabled"`
-	JSONLogEnabled bool   `json:"json_log_enabled"`
-	JSONLogPath    string `json:"json_log_path"`
-	WebhookURL     string `json:"webhook_url"`
-	WebhookEnabled bool   `json:"webhook_enabled"`
-	MinSeverity    string `json:"min_severity"`
+	ConsoleEnabled bool   `json:"console_enabled" yaml:"console_enabled"`
+	JSONLogEnabled bool   `json:"json_log_enabled" yaml:"json_log_enabled"`
+	JSONLogPath    string `json:"json_log_path" yaml:"json_log_path"`
+	WebhookURL     string `json:"webhook_url" yaml:"webhook_url"`
+	WebhookEnabled bool   `json:"webhook_enabled" yaml:"webhook_enabled"`
+	MinSeverity    string `json:"min_severity" yaml:"min_severity"`
 }
 
 // DefaultAlertConfig returns an AlertConfig with sensible defaults.
@@ -125,37 +133,21 @@ func DefaultAlertConfig() AlertConfig {
 	}
 }
 
-// LLMConfig holds hybrid LLM backend configuration.
-type LLMConfig struct {
-	Backend string       `json:"backend"` // "auto", "ollama"
-	Ollama  OllamaConfig `json:"ollama"`
-}
-
-// DefaultLLMConfig returns a LLMConfig with sensible defaults.
-func DefaultLLMConfig() LLMConfig {
-	return LLMConfig{
-		Backend: "auto",
-		Ollama:  DefaultOllamaConfig(),
-	}
-}
-
 // AegisConfig is the top-level configuration for the Aegis IDS.
 type AegisConfig struct {
-	Ollama  OllamaConfig  `json:"ollama"`
-	LLM     LLMConfig     `json:"llm"`
-	Capture CaptureConfig `json:"capture"`
-	Cadence CadenceConfig `json:"cadence"`
-	Rules   RulesConfig   `json:"rules"`
-	Alerts  AlertConfig   `json:"alerts"`
-	Verbose bool          `json:"verbose"`
+	Ollama  OllamaConfig  `json:"ollama" yaml:"ollama"`
+	Capture CaptureConfig `json:"capture" yaml:"capture"`
+	Cadence CadenceConfig `json:"cadence" yaml:"cadence"`
+	Rules   RulesConfig   `json:"rules" yaml:"rules"`
+	Alerts  AlertConfig   `json:"alerts" yaml:"alerts"`
+	Verbose bool          `json:"verbose" yaml:"verbose"`
 }
 
-// DefaultConfig returns a fully initialized AegisConfig with defaults.
+// DefaultConfig returns a fully initialized AegisConfig with defaults and
+// environment overrides applied.
 func DefaultConfig() AegisConfig {
-	ollama := DefaultOllamaConfig()
 	return AegisConfig{
-		Ollama:  ollama,
-		LLM:     LLMConfig{Backend: "auto", Ollama: ollama},
+		Ollama:  DefaultOllamaConfig(),
 		Capture: DefaultCaptureConfig(),
 		Cadence: DefaultCadenceConfig(),
 		Rules:   DefaultRulesConfig(),
@@ -164,33 +156,74 @@ func DefaultConfig() AegisConfig {
 	}
 }
 
-// FromFile loads configuration from a JSON file, overlaying on defaults.
+// FromFile loads configuration from a YAML or JSON file, overlaying it on the
+// defaults. Environment variables are applied last and take precedence.
+// Unknown keys are rejected so typos do not silently fall back to defaults.
 func FromFile(path string) (AegisConfig, error) {
 	cfg := DefaultConfig()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return cfg, err
 	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return cfg, err
+	dec := yaml.NewDecoder(strings.NewReader(string(data)))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+		return cfg, fmt.Errorf("parsing %s: %w", path, err)
 	}
-	// Sync LLM.Ollama with top-level Ollama
-	cfg.LLM.Ollama = cfg.Ollama
+	cfg.Ollama.applyEnv()
+	if err := cfg.Validate(); err != nil {
+		return cfg, fmt.Errorf("%s: %w", path, err)
+	}
 	return cfg, nil
 }
 
-// EnsureDirs creates necessary data directories.
+// Load returns DefaultConfig when path is empty, else FromFile(path).
+func Load(path string) (AegisConfig, error) {
+	if path == "" {
+		cfg := DefaultConfig()
+		return cfg, cfg.Validate()
+	}
+	return FromFile(path)
+}
+
+// ValidSeverities lists accepted severity names, most severe first.
+var ValidSeverities = []string{"critical", "high", "medium", "low", "info"}
+
+// Validate checks values that would otherwise cause silent misbehavior.
+func (c *AegisConfig) Validate() error {
+	ok := false
+	for _, s := range ValidSeverities {
+		if c.Alerts.MinSeverity == s {
+			ok = true
+		}
+	}
+	if !ok {
+		return fmt.Errorf("alerts.min_severity %q is not one of %v", c.Alerts.MinSeverity, ValidSeverities)
+	}
+	if c.Cadence.MinPacketsForAnalysis < 3 {
+		return fmt.Errorf("cadence.min_packets_for_analysis must be >= 3")
+	}
+	if c.Cadence.ITTWindowSize < 5 {
+		return fmt.Errorf("cadence.itt_window_size must be >= 5")
+	}
+	if c.Cadence.IATBucketMs <= 0 {
+		return fmt.Errorf("cadence.iat_bucket_ms must be > 0")
+	}
+	if c.Capture.FlowTimeout <= 0 {
+		return fmt.Errorf("capture.flow_timeout must be > 0")
+	}
+	if c.Alerts.WebhookEnabled && c.Alerts.WebhookURL == "" {
+		return fmt.Errorf("alerts.webhook_enabled is true but alerts.webhook_url is empty")
+	}
+	return nil
+}
+
+// EnsureDirs creates the directory for the JSON alert log, if enabled.
+// Other directories (rules, profiles, pcap) are only read or created by the
+// features that use them.
 func (c *AegisConfig) EnsureDirs() error {
-	dirs := []string{
-		c.Capture.PcapDir,
-		c.Cadence.ITTProfilesDir,
-		c.Rules.RulesDir,
-	}
 	if c.Alerts.JSONLogEnabled {
-		dirs = append(dirs, filepath.Dir(c.Alerts.JSONLogPath))
-	}
-	for _, d := range dirs {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(c.Alerts.JSONLogPath), 0o755); err != nil {
 			return err
 		}
 	}
@@ -200,6 +233,15 @@ func (c *AegisConfig) EnsureDirs() error {
 // ToJSON serializes the config to JSON.
 func (c *AegisConfig) ToJSON() (string, error) {
 	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// ToYAML serializes the config to YAML.
+func (c *AegisConfig) ToYAML() (string, error) {
+	data, err := yaml.Marshal(c)
 	if err != nil {
 		return "", err
 	}

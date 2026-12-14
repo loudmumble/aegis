@@ -2,8 +2,14 @@ package api
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/loudmumble/aegis/internal/version"
 )
 
 func newTestStore() *Store {
@@ -232,27 +238,14 @@ func TestDashboardEndpoint(t *testing.T) {
 	}
 }
 
-func TestCORSHeaders(t *testing.T) {
-	store := newTestStore()
-	router := NewRouter(store)
-	req := httptest.NewRequest("GET", "/health", nil)
+func TestNoWildcardCORS(t *testing.T) {
+	router := NewRouter(newTestStore())
+	req := httptest.NewRequest("GET", "/api/alerts", nil)
+	req.Header.Set("Origin", "https://evil.example")
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
-
-	if w.Header().Get("Access-Control-Allow-Origin") != "*" {
-		t.Error("expected CORS header")
-	}
-}
-
-func TestCORSPreflight(t *testing.T) {
-	store := newTestStore()
-	router := NewRouter(store)
-	req := httptest.NewRequest("OPTIONS", "/api/alerts", nil)
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-
-	if w.Code != 200 {
-		t.Errorf("expected 200 for OPTIONS, got %d", w.Code)
+	if w.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Error("API must not grant cross-origin read access to alert data")
 	}
 }
 
@@ -269,8 +262,8 @@ func Test404(t *testing.T) {
 }
 
 func TestVersion(t *testing.T) {
-	if Version != "0.3.0b1" {
-		t.Errorf("expected version 0.3.0b1, got %s", Version)
+	if Version != version.Version {
+		t.Errorf("API version %s differs from release version %s", Version, version.Version)
 	}
 }
 
@@ -314,15 +307,66 @@ func TestStoreByType(t *testing.T) {
 	}
 }
 
-func TestHTTPMethods(t *testing.T) {
-	store := newTestStore()
+func TestReadOnlyMethods(t *testing.T) {
+	router := NewRouter(newTestStore())
+	for _, m := range []string{"POST", "PUT", "DELETE", "OPTIONS"} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(m, "/api/alerts", nil))
+		if w.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s: expected 405, got %d", m, w.Code)
+		}
+	}
+}
+
+func TestStoreReadsJSONLFiles(t *testing.T) {
+	dir := t.TempDir()
+	alerts := filepath.Join(dir, "alerts.jsonl")
+	analyses := filepath.Join(dir, "analyses.jsonl")
+	os.WriteFile(alerts, []byte(`{"severity":"high","type":"agent","title":"a"}
+not json
+{"severity":"critical","type":"mixed","title":"b"}
+`), 0o644)
+	os.WriteFile(analyses, []byte(`{"source":"x.pcap","alerts_generated":2}
+`), 0o644)
+	store := &Store{AlertsPath: alerts, AnalysesPath: analyses}
 	router := NewRouter(store)
 
-	// POST should still work (no method filtering in this simple API)
-	req := httptest.NewRequest("POST", "/health", nil)
 	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-	if w.Code != 200 {
-		t.Errorf("expected 200 for POST /health, got %d", w.Code)
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/api/stats", nil))
+	var stats map[string]interface{}
+	json.Unmarshal(w.Body.Bytes(), &stats)
+	if stats["total_alerts"].(float64) != 2 || stats["total_analyses"].(float64) != 1 {
+		t.Fatalf("unexpected stats: %v", stats)
+	}
+	bt := stats["by_type"].(map[string]interface{})
+	if bt["agent"].(float64) != 1 || bt["mixed"].(float64) != 1 {
+		t.Errorf("by_type should use the alert type field: %v", bt)
+	}
+
+	// New lines appended by another process show up on the next request.
+	f, _ := os.OpenFile(alerts, os.O_APPEND|os.O_WRONLY, 0o644)
+	f.WriteString(`{"severity":"low","type":"agent","title":"c"}` + "\n")
+	f.Close()
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/api/alerts?limit=1", nil))
+	var resp map[string]interface{}
+	json.Unmarshal(w.Body.Bytes(), &resp)
+	list := resp["alerts"].([]interface{})
+	if resp["count"].(float64) != 3 || len(list) != 1 || list[0].(map[string]interface{})["title"] != "c" {
+		t.Errorf("expected the newest alert, got %v", resp)
+	}
+}
+
+func TestStoreMissingFilesAreEmpty(t *testing.T) {
+	store := &Store{AlertsPath: filepath.Join(t.TempDir(), "none.jsonl")}
+	store.refresh()
+	if store.AlertCount() != 0 {
+		t.Error("expected no alerts")
+	}
+}
+
+func TestDashboardEscapesHTML(t *testing.T) {
+	if !strings.Contains(DashboardHTML, "function esc(") {
+		t.Error("dashboard must escape values before inserting them as HTML")
 	}
 }

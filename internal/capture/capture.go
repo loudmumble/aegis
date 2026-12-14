@@ -1,14 +1,27 @@
-// Package capture provides network flow tracking and packet timing extraction.
+// Package capture provides network flow tracking, packet timing extraction,
+// PCAP/PCAPNG reading and writing, and synthetic traffic generation.
 package capture
 
 import (
 	"fmt"
-	"math"
 	"sort"
+	"strings"
 	"time"
 )
 
+// TCP flag names used in Packet.Flags. Flags are joined with "|", e.g. "PSH|ACK".
+const (
+	FlagFIN = "FIN"
+	FlagSYN = "SYN"
+	FlagRST = "RST"
+	FlagPSH = "PSH"
+	FlagACK = "ACK"
+	FlagURG = "URG"
+)
+
 // FlowKey is a bidirectional flow identifier (sorted so A→B and B→A share a key).
+// The ordering inside the key is canonical, NOT client/server; use
+// NetworkFlow.ClientIP/ClientPort to know which side initiated the flow.
 type FlowKey struct {
 	SrcIP    string
 	SrcPort  int
@@ -34,30 +47,59 @@ func (k FlowKey) String() string {
 type Packet struct {
 	Timestamp   float64
 	Size        int
-	Direction   string // "forward" or "reverse"
-	Flags       string // TCP flags: SYN, ACK, PSH, FIN, RST
+	Direction   string // "forward" (client→server) or "reverse" (server→client)
+	Flags       string // TCP flags, e.g. "SYN", "PSH|ACK"
 	PayloadSize int
 }
 
 // NetworkFlow is a bidirectional network flow with timing data.
+//
+// "forward" means client→server and "reverse" means server→client, where the
+// client is the side that sent the initial SYN (or, for flows whose start was
+// not captured, the side with the higher / ephemeral port).
 type NetworkFlow struct {
 	Key               FlowKey
+	ClientIP          string
+	ClientPort        int
 	Packets           []Packet
 	StartTime         float64
 	LastSeen          float64
 	TotalBytesForward int
 	TotalBytesReverse int
 	IsComplete        bool
+	started           bool
 }
 
-// NewNetworkFlow creates an empty flow for the given key.
+// NewNetworkFlow creates an empty flow for the given key. The key's Src side
+// is assumed to be the client; FlowTracker overrides this from the first packet.
 func NewNetworkFlow(key FlowKey) *NetworkFlow {
-	return &NetworkFlow{Key: key}
+	return &NetworkFlow{Key: key, ClientIP: key.SrcIP, ClientPort: key.SrcPort}
+}
+
+// ServerIP returns the server-side IP.
+func (f *NetworkFlow) ServerIP() string {
+	if f.ClientIP == f.Key.SrcIP && f.ClientPort == f.Key.SrcPort {
+		return f.Key.DstIP
+	}
+	return f.Key.SrcIP
+}
+
+// ServerPort returns the server-side port.
+func (f *NetworkFlow) ServerPort() int {
+	if f.ClientIP == f.Key.SrcIP && f.ClientPort == f.Key.SrcPort {
+		return f.Key.DstPort
+	}
+	return f.Key.SrcPort
+}
+
+// Label returns "client:port → server:port (proto)" using the detected roles.
+func (f *NetworkFlow) Label() string {
+	return fmt.Sprintf("%s:%d → %s:%d (%s)", f.ClientIP, f.ClientPort, f.ServerIP(), f.ServerPort(), f.Key.Protocol)
 }
 
 // Duration returns the flow duration in seconds.
 func (f *NetworkFlow) Duration() float64 {
-	if f.StartTime > 0 {
+	if f.started {
 		return f.LastSeen - f.StartTime
 	}
 	return 0.0
@@ -68,106 +110,92 @@ func (f *NetworkFlow) PacketCount() int {
 	return len(f.Packets)
 }
 
-// ForwardPackets returns packets in the forward direction.
+// ForwardPackets returns client→server packets.
 func (f *NetworkFlow) ForwardPackets() []Packet {
+	return f.filter(func(p Packet) bool { return p.Direction == "forward" })
+}
+
+// ReversePackets returns server→client packets.
+func (f *NetworkFlow) ReversePackets() []Packet {
+	return f.filter(func(p Packet) bool { return p.Direction == "reverse" })
+}
+
+// ReverseDataPackets returns server→client packets that carry payload. These
+// are the packets whose timing reflects response/token generation; pure ACKs
+// and handshake packets are excluded.
+func (f *NetworkFlow) ReverseDataPackets() []Packet {
+	return f.filter(func(p Packet) bool { return p.Direction == "reverse" && p.PayloadSize > 0 })
+}
+
+// DataPackets returns all packets (either direction) that carry payload.
+func (f *NetworkFlow) DataPackets() []Packet {
+	return f.filter(func(p Packet) bool { return p.PayloadSize > 0 })
+}
+
+func (f *NetworkFlow) filter(keep func(Packet) bool) []Packet {
 	var result []Packet
 	for _, p := range f.Packets {
-		if p.Direction == "forward" {
+		if keep(p) {
 			result = append(result, p)
 		}
 	}
 	return result
 }
 
-// ReversePackets returns packets in the reverse direction.
-func (f *NetworkFlow) ReversePackets() []Packet {
-	var result []Packet
-	for _, p := range f.Packets {
-		if p.Direction == "reverse" {
-			result = append(result, p)
-		}
+// IATs returns inter-arrival times (ms) for the given packet sequence.
+func IATs(pkts []Packet) []float64 {
+	if len(pkts) < 2 {
+		return nil
 	}
-	return result
+	iats := make([]float64, 0, len(pkts)-1)
+	for i := 1; i < len(pkts); i++ {
+		iats = append(iats, (pkts[i].Timestamp-pkts[i-1].Timestamp)*1000)
+	}
+	return iats
 }
 
 // InterArrivalTimes returns all inter-arrival times in milliseconds.
-func (f *NetworkFlow) InterArrivalTimes() []float64 {
-	if len(f.Packets) < 2 {
-		return nil
-	}
-	iats := make([]float64, 0, len(f.Packets)-1)
-	for i := 1; i < len(f.Packets); i++ {
-		delta := (f.Packets[i].Timestamp - f.Packets[i-1].Timestamp) * 1000
-		iats = append(iats, delta)
-	}
-	return iats
-}
+func (f *NetworkFlow) InterArrivalTimes() []float64 { return IATs(f.Packets) }
 
 // ForwardIATs returns inter-arrival times for forward direction only (ms).
-func (f *NetworkFlow) ForwardIATs() []float64 {
-	fwd := f.ForwardPackets()
-	if len(fwd) < 2 {
-		return nil
-	}
-	iats := make([]float64, 0, len(fwd)-1)
-	for i := 1; i < len(fwd); i++ {
-		delta := (fwd[i].Timestamp - fwd[i-1].Timestamp) * 1000
-		iats = append(iats, delta)
-	}
-	return iats
-}
+func (f *NetworkFlow) ForwardIATs() []float64 { return IATs(f.ForwardPackets()) }
 
 // ReverseIATs returns inter-arrival times for reverse direction only (ms).
-func (f *NetworkFlow) ReverseIATs() []float64 {
-	rev := f.ReversePackets()
-	if len(rev) < 2 {
-		return nil
-	}
-	iats := make([]float64, 0, len(rev)-1)
-	for i := 1; i < len(rev); i++ {
-		delta := (rev[i].Timestamp - rev[i-1].Timestamp) * 1000
-		iats = append(iats, delta)
-	}
-	return iats
-}
+func (f *NetworkFlow) ReverseIATs() []float64 { return IATs(f.ReversePackets()) }
 
-// AddPacket adds a packet to this flow, determining direction automatically.
+// AddPacket adds a packet to this flow; direction is derived from the flow's client side.
 func (f *NetworkFlow) AddPacket(timestamp float64, size int, srcIP string, srcPort int, flags string, payloadSize int) {
-	direction := "forward"
-	if srcIP == f.Key.SrcIP && srcPort == f.Key.SrcPort {
+	direction := "reverse"
+	if srcIP == f.ClientIP && srcPort == f.ClientPort {
 		direction = "forward"
 		f.TotalBytesForward += size
 	} else {
-		direction = "reverse"
 		f.TotalBytesReverse += size
 	}
 
-	pkt := Packet{
+	f.Packets = append(f.Packets, Packet{
 		Timestamp:   timestamp,
 		Size:        size,
 		Direction:   direction,
 		Flags:       flags,
 		PayloadSize: payloadSize,
-	}
-	f.Packets = append(f.Packets, pkt)
+	})
 
-	if f.StartTime == 0.0 {
+	if !f.started {
 		f.StartTime = timestamp
+		f.started = true
 	}
-	f.LastSeen = timestamp
+	if timestamp > f.LastSeen {
+		f.LastSeen = timestamp
+	}
 
-	if containsFlag(flags, "FIN") || containsFlag(flags, "RST") {
+	if containsFlag(flags, FlagFIN) || containsFlag(flags, FlagRST) {
 		f.IsComplete = true
 	}
 }
 
 func containsFlag(flags, flag string) bool {
-	for i := 0; i <= len(flags)-len(flag); i++ {
-		if flags[i:i+len(flag)] == flag {
-			return true
-		}
-	}
-	return false
+	return flag != "" && strings.Contains(flags, flag)
 }
 
 // ToDict serializes for JSON export.
@@ -180,6 +208,8 @@ func (f *NetworkFlow) ToDict() map[string]interface{} {
 			"dst_port": f.Key.DstPort,
 			"protocol": f.Key.Protocol,
 		},
+		"client":              fmt.Sprintf("%s:%d", f.ClientIP, f.ClientPort),
+		"server":              fmt.Sprintf("%s:%d", f.ServerIP(), f.ServerPort()),
 		"start_time":          f.StartTime,
 		"duration":            f.Duration(),
 		"packet_count":        f.PacketCount(),
@@ -196,13 +226,17 @@ type FlowTracker struct {
 	Flows          map[FlowKey]*NetworkFlow
 	CompletedFlows []*NetworkFlow
 	FlowTimeout    float64
+	// closing holds flows that saw FIN/RST so trailing packets (FIN/ACK,
+	// final ACK) attach to them instead of spawning a new flow.
+	closing map[FlowKey]*NetworkFlow
 }
 
-// NewFlowTracker creates a FlowTracker with the given timeout.
+// NewFlowTracker creates a FlowTracker with the given idle timeout (seconds).
 func NewFlowTracker(flowTimeout float64) *FlowTracker {
 	return &FlowTracker{
 		Flows:       make(map[FlowKey]*NetworkFlow),
 		FlowTimeout: flowTimeout,
+		closing:     make(map[FlowKey]*NetworkFlow),
 	}
 }
 
@@ -210,9 +244,20 @@ func NewFlowTracker(flowTimeout float64) *FlowTracker {
 func (ft *FlowTracker) ProcessPacket(timestamp float64, srcIP string, srcPort int, dstIP string, dstPort int, protocol string, size int, flags string, payloadSize int) *NetworkFlow {
 	key := NewFlowKey(srcIP, srcPort, dstIP, dstPort, protocol)
 
+	// Trailing packets of a flow that just closed.
+	if cf, ok := ft.closing[key]; ok {
+		isNewSYN := containsFlag(flags, FlagSYN) && !containsFlag(flags, FlagACK)
+		if !isNewSYN && timestamp-cf.LastSeen <= ft.FlowTimeout {
+			cf.AddPacket(timestamp, size, srcIP, srcPort, flags, payloadSize)
+			return cf
+		}
+		delete(ft.closing, key)
+	}
+
 	flow, exists := ft.Flows[key]
 	if !exists {
 		flow = NewNetworkFlow(key)
+		flow.ClientIP, flow.ClientPort = inferClient(srcIP, srcPort, dstIP, dstPort, flags)
 		ft.Flows[key] = flow
 	}
 
@@ -221,48 +266,75 @@ func (ft *FlowTracker) ProcessPacket(timestamp float64, srcIP string, srcPort in
 	if flow.IsComplete {
 		ft.CompletedFlows = append(ft.CompletedFlows, flow)
 		delete(ft.Flows, key)
+		ft.closing[key] = flow
 	}
 
 	return flow
 }
 
-// ExpireFlows expires flows that have been idle too long.
+// inferClient decides which endpoint is the client from the first packet seen.
+func inferClient(srcIP string, srcPort int, dstIP string, dstPort int, flags string) (string, int) {
+	syn := containsFlag(flags, FlagSYN)
+	ack := containsFlag(flags, FlagACK)
+	switch {
+	case syn && !ack:
+		return srcIP, srcPort // SYN sender is the client
+	case syn && ack:
+		return dstIP, dstPort // SYN-ACK sender is the server
+	case srcPort > dstPort:
+		return srcIP, srcPort // mid-stream: ephemeral (higher) port is the client
+	case dstPort > srcPort:
+		return dstIP, dstPort
+	default:
+		return srcIP, srcPort
+	}
+}
+
+// ExpireFlows expires flows idle for longer than FlowTimeout relative to
+// currentTime (seconds since epoch). currentTime 0 means "now".
 func (ft *FlowTracker) ExpireFlows(currentTime float64) []*NetworkFlow {
 	if currentTime == 0 {
-		currentTime = float64(time.Now().Unix())
+		currentTime = float64(time.Now().UnixNano()) / 1e9
 	}
 	var expired []*NetworkFlow
-	var keysToRemove []FlowKey
-
 	for key, flow := range ft.Flows {
 		if currentTime-flow.LastSeen > ft.FlowTimeout {
 			flow.IsComplete = true
 			expired = append(expired, flow)
-			keysToRemove = append(keysToRemove, key)
+			delete(ft.Flows, key)
 		}
 	}
-
-	for _, key := range keysToRemove {
-		delete(ft.Flows, key)
+	for key, flow := range ft.closing {
+		if currentTime-flow.LastSeen > ft.FlowTimeout {
+			delete(ft.closing, key)
+		}
 	}
-
+	sortByStart(expired)
 	ft.CompletedFlows = append(ft.CompletedFlows, expired...)
 	return expired
 }
 
-// GetActiveFlows returns all currently active flows.
+// GetActiveFlows returns all currently active flows, ordered by start time.
 func (ft *FlowTracker) GetActiveFlows() []*NetworkFlow {
 	result := make([]*NetworkFlow, 0, len(ft.Flows))
 	for _, flow := range ft.Flows {
 		result = append(result, flow)
 	}
+	sortByStart(result)
 	return result
+}
+
+// AllFlows returns completed flows followed by active flows.
+func (ft *FlowTracker) AllFlows() []*NetworkFlow {
+	all := make([]*NetworkFlow, 0, len(ft.CompletedFlows)+len(ft.Flows))
+	all = append(all, ft.CompletedFlows...)
+	return append(all, ft.GetActiveFlows()...)
 }
 
 // GetAnalyzableFlows returns active flows with enough packets for cadence analysis.
 func (ft *FlowTracker) GetAnalyzableFlows(minPackets int) []*NetworkFlow {
 	var result []*NetworkFlow
-	for _, flow := range ft.Flows {
+	for _, flow := range ft.GetActiveFlows() {
 		if flow.PacketCount() >= minPackets {
 			result = append(result, flow)
 		}
@@ -286,121 +358,38 @@ func (ft *FlowTracker) Stats() map[string]int {
 	}
 }
 
-// GenerateTestFlows generates synthetic network flows for testing.
-// Patterns: "agent" (regular LLM streaming), "human" (irregular), "mixed" (transition).
-func GenerateTestFlows(pattern string) ([]*NetworkFlow, error) {
-	tracker := NewFlowTracker(30.0)
-
-	srcIP := "10.0.0.50"
-	dstIP := "192.168.1.100"
-	srcPort := 54321
-	dstPort := 443
-
-	baseTime := 1000000000.0
-
-	switch pattern {
-	case "agent":
-		t := baseTime
-		for i := 0; i < 200; i++ {
-			if i%20 == 0 {
-				tracker.ProcessPacket(t, srcIP, srcPort, dstIP, dstPort, "tcp", 150+pseudoRandInt(200), "PA", 150)
-				t += 0.001 + pseudoRandFloat()*0.004
-			}
-			iat := pseudoGauss(0.045, 0.003)
-			if iat < 0.010 {
-				iat = 0.010
-			}
-			t += iat
-			tracker.ProcessPacket(t, dstIP, dstPort, srcIP, srcPort, "tcp", 20+pseudoRandInt(60), "PA", 50)
+func sortByStart(flows []*NetworkFlow) {
+	sort.SliceStable(flows, func(i, j int) bool {
+		if flows[i].StartTime != flows[j].StartTime {
+			return flows[i].StartTime < flows[j].StartTime
 		}
-
-	case "human":
-		t := baseTime
-		for i := 0; i < 100; i++ {
-			thinkTime := pseudoExpovariate(0.5)
-			if thinkTime > 15.0 {
-				thinkTime = 15.0
-			}
-			t += thinkTime
-			tracker.ProcessPacket(t, srcIP, srcPort, dstIP, dstPort, "tcp", 10+pseudoRandInt(200), "PA", 100)
-
-			respDelay := 0.05 + pseudoRandFloat()*1.95
-			t += respDelay
-			tracker.ProcessPacket(t, dstIP, dstPort, srcIP, srcPort, "tcp", 50+pseudoRandInt(5000), "PA", 500)
-		}
-
-	case "mixed":
-		t := baseTime
-		// Phase 1: Human (50 exchanges)
-		for i := 0; i < 50; i++ {
-			t += pseudoExpovariate(0.5)
-			tracker.ProcessPacket(t, srcIP, srcPort, dstIP, dstPort, "tcp", 10+pseudoRandInt(200), "PA", 100)
-			t += 0.05 + pseudoRandFloat()*1.95
-			tracker.ProcessPacket(t, dstIP, dstPort, srcIP, srcPort, "tcp", 50+pseudoRandInt(1000), "PA", 200)
-		}
-		// Phase 2: Agent (150 tokens)
-		for i := 0; i < 150; i++ {
-			if i%25 == 0 {
-				tracker.ProcessPacket(t, srcIP, srcPort, dstIP, dstPort, "tcp", 200+pseudoRandInt(300), "PA", 300)
-				t += 0.001 + pseudoRandFloat()*0.004
-			}
-			iat := pseudoGauss(0.045, 0.003)
-			if iat < 0.010 {
-				iat = 0.010
-			}
-			t += iat
-			tracker.ProcessPacket(t, dstIP, dstPort, srcIP, srcPort, "tcp", 20+pseudoRandInt(60), "PA", 50)
-		}
-
-	default:
-		return nil, fmt.Errorf("unknown pattern: %s. Use: agent, human, mixed", pattern)
-	}
-
-	// Expire all flows
-	tracker.ExpireFlows(baseTime + 100000)
-	all := append(tracker.CompletedFlows, tracker.GetActiveFlows()...)
-	return all, nil
-}
-
-// Simple deterministic pseudo-random functions for test data generation.
-var pseudoSeed uint64 = 42
-
-func pseudoRandFloat() float64 {
-	pseudoSeed = pseudoSeed*6364136223846793005 + 1442695040888963407
-	return float64(pseudoSeed>>33) / float64(1<<31)
-}
-
-func pseudoRandInt(max int) int {
-	return int(pseudoRandFloat() * float64(max))
-}
-
-func pseudoGauss(mean, std float64) float64 {
-	// Box-Muller transform
-	u1 := pseudoRandFloat()
-	u2 := pseudoRandFloat()
-	if u1 < 1e-10 {
-		u1 = 1e-10
-	}
-	z := math.Sqrt(-2*math.Log(u1)) * math.Cos(2*math.Pi*u2)
-	return mean + std*z
-}
-
-func pseudoExpovariate(lambda float64) float64 {
-	u := pseudoRandFloat()
-	if u < 1e-10 {
-		u = 1e-10
-	}
-	return -math.Log(u) / lambda
-}
-
-// ResetPseudoSeed resets the pseudo-random seed for reproducible tests.
-func ResetPseudoSeed() {
-	pseudoSeed = 42
+		return flows[i].Key.String() < flows[j].Key.String()
+	})
 }
 
 // SortFlowsByPacketCount sorts flows by packet count descending.
 func SortFlowsByPacketCount(flows []*NetworkFlow) {
-	sort.Slice(flows, func(i, j int) bool {
+	sort.SliceStable(flows, func(i, j int) bool {
 		return flows[i].PacketCount() > flows[j].PacketCount()
 	})
+}
+
+// TrimPackets keeps only the most recent max packets of each active flow, to
+// bound memory during long-running live capture. Byte counters are unchanged.
+func (ft *FlowTracker) TrimPackets(max int) {
+	if max <= 0 {
+		return
+	}
+	for _, f := range ft.Flows {
+		if len(f.Packets) > max {
+			f.Packets = append([]Packet(nil), f.Packets[len(f.Packets)-max:]...)
+		}
+	}
+}
+
+// DrainCompleted returns and forgets completed flows.
+func (ft *FlowTracker) DrainCompleted() []*NetworkFlow {
+	out := ft.CompletedFlows
+	ft.CompletedFlows = nil
+	return out
 }

@@ -1,0 +1,10 @@
+# Custom timing profiles: mean and standard deviation (ms) of the gap between
+# server→client data packets. Measure these from your own captures (e.g. with
+# `aegis analyze capture.pcap -v`) before relying on them. Same-named profiles
+# override the built-ins.
+
+llm:
+  my-local-model: {mean_ms: 22.0, std_ms: 4.0}
+
+c2:
+  my-implant-10s: {mean_ms: 10000.0, std_ms: 1500.0}

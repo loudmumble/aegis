@@ -1,0 +1,274 @@
+// Package monitor implements live capture: packets are read from a pcap
+// stream (normally `tcpdump -w -`), tracked into flows, and analyzed on a
+// fixed interval with the shared pipeline.
+package monitor
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/loudmumble/aegis/internal/alerting"
+	"github.com/loudmumble/aegis/internal/capture"
+	"github.com/loudmumble/aegis/internal/config"
+	"github.com/loudmumble/aegis/internal/pipeline"
+)
+
+// MaxPacketsPerFlow bounds memory per active flow.
+const MaxPacketsPerFlow = 5000
+
+// Options controls a monitor session.
+type Options struct {
+	Interval time.Duration
+	SkipLLM  bool
+	Verbose  bool
+	Preserve bool   // keep pcap segments for intervals that raised alerts
+	PcapDir  string // where segments are written when Preserve is set
+	Source   string // label for alerts, e.g. "live:eth0"
+	LLM      pipeline.Generator
+}
+
+// Monitor holds live-capture state.
+type Monitor struct {
+	cfg     config.AegisConfig
+	opts    Options
+	out     io.Writer
+	mu      sync.Mutex
+	tracker *capture.FlowTracker
+	alerted map[string]bool // flow|rule pairs already alerted
+	seg     *segment
+	packets int
+	// Stats
+	Intervals    int
+	AlertsRaised int
+	SegmentsKept []string
+}
+
+type segment struct {
+	path     string
+	f        *os.File
+	bw       *bufio.Writer
+	w        *capture.PcapWriter
+	linkType int
+	records  int
+}
+
+// New creates a Monitor.
+func New(cfg config.AegisConfig, opts Options, out io.Writer) *Monitor {
+	return &Monitor{
+		cfg:     cfg,
+		opts:    opts,
+		out:     out,
+		tracker: capture.NewFlowTracker(cfg.Capture.FlowTimeout),
+		alerted: map[string]bool{},
+	}
+}
+
+// Add ingests one captured record.
+func (m *Monitor) Add(rec capture.RawRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.opts.Preserve {
+		if err := m.writeSegment(rec); err != nil {
+			return err
+		}
+	}
+	p, err := capture.Decode(rec)
+	if err != nil {
+		return nil // non-TCP/UDP traffic is ignored
+	}
+	m.packets++
+	m.tracker.Track(p)
+	return nil
+}
+
+func (m *Monitor) writeSegment(rec capture.RawRecord) error {
+	if m.seg != nil && m.seg.linkType != rec.LinkType {
+		m.closeSegment(true)
+	}
+	if m.seg == nil {
+		if err := os.MkdirAll(m.opts.PcapDir, 0o755); err != nil {
+			return err
+		}
+		name := fmt.Sprintf("aegis-%s-%03d.pcap", time.Now().UTC().Format("20060102T150405Z"), m.Intervals%1000)
+		path := filepath.Join(m.opts.PcapDir, name)
+		f, err := os.Create(path)
+		if err != nil {
+			return err
+		}
+		bw := bufio.NewWriter(f)
+		w, err := capture.NewPcapWriter(bw, rec.LinkType)
+		if err != nil {
+			f.Close()
+			return err
+		}
+		m.seg = &segment{path: path, f: f, bw: bw, w: w, linkType: rec.LinkType}
+	}
+	m.seg.records++
+	return m.seg.w.WriteRecord(rec)
+}
+
+// closeSegment closes the current segment, deleting it unless keep is true.
+func (m *Monitor) closeSegment(keep bool) {
+	if m.seg == nil {
+		return
+	}
+	m.seg.bw.Flush()
+	m.seg.f.Close()
+	if keep && m.seg.records > 0 {
+		m.SegmentsKept = append(m.SegmentsKept, m.seg.path)
+	} else {
+		os.Remove(m.seg.path)
+	}
+	m.seg = nil
+}
+
+// AnalyzeInterval runs the pipeline over flows with enough data, routes alerts
+// that were not already raised for the same flow and rule, and rotates the
+// pcap segment. now is the capture clock (seconds since epoch).
+func (m *Monitor) AnalyzeInterval(now float64) (*pipeline.Result, []alerting.Alert, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.Intervals++
+
+	m.tracker.ExpireFlows(now)
+	completed := m.tracker.DrainCompleted()
+	flows := append(completed, m.tracker.GetActiveFlows()...)
+
+	res, err := pipeline.Run(flows, m.cfg, pipeline.Options{SkipLLM: m.opts.SkipLLM, Source: m.opts.Source, LLM: m.opts.LLM})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Only route alerts with at least one new (flow, rule) pair.
+	var fresh []alerting.Alert
+	for _, a := range res.Alerts {
+		isNew := false
+		for _, rm := range a.RuleMatches {
+			k := a.Flow + "|" + fmt.Sprint(rm["rule_id"])
+			if !m.alerted[k] {
+				m.alerted[k] = true
+				isNew = true
+			}
+		}
+		if isNew {
+			fresh = append(fresh, a)
+		}
+	}
+	// Forget dedup state for flows that are gone.
+	for _, f := range completed {
+		label := f.Label()
+		for k := range m.alerted {
+			if len(k) > len(label) && k[:len(label)+1] == label+"|" {
+				delete(m.alerted, k)
+			}
+		}
+	}
+
+	ts := time.Now().Format("15:04:05")
+	fmt.Fprintf(m.out, "[%s] interval %d: %d packets, %d flows analyzed, %d suspicious, %d new alerts\n",
+		ts, m.Intervals, m.packets, res.FlowsAnalyzed, len(res.Suspicious), len(fresh))
+	if m.opts.Verbose {
+		fmt.Fprintf(m.out, "  %s\n", res.LLMNotice())
+	}
+	m.packets = 0
+
+	ap := alerting.NewAlertPipeline(m.cfg.Alerts)
+	ap.Console = m.out
+	for _, err := range ap.Route(fresh) {
+		fmt.Fprintf(os.Stderr, "warning: %v\n", err)
+	}
+	if len(fresh) > 0 || res.FlowsAnalyzed > 0 {
+		res.Alerts = fresh
+		if err := pipeline.RecordAnalysis(m.cfg, res); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: recording analysis: %v\n", err)
+		}
+	}
+	m.AlertsRaised += len(fresh)
+
+	if m.opts.Preserve {
+		keep := len(fresh) > 0
+		path := ""
+		if m.seg != nil {
+			path = m.seg.path
+		}
+		m.closeSegment(keep)
+		if keep && path != "" {
+			fmt.Fprintf(m.out, "  preserved %s\n", path)
+		}
+	}
+	m.tracker.TrimPackets(MaxPacketsPerFlow)
+	return res, fresh, nil
+}
+
+// Run reads records from src until ctx is cancelled or src ends, analyzing
+// every opts.Interval and once more at the end.
+func (m *Monitor) Run(ctx context.Context, src capture.PacketSource) error {
+	recs := make(chan capture.RawRecord, 4096)
+	errc := make(chan error, 1)
+	go func() {
+		defer close(recs)
+		for {
+			rec, err := src.Next()
+			if err != nil {
+				if err != io.EOF {
+					errc <- err
+				}
+				return
+			}
+			select {
+			case recs <- rec:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	ticker := time.NewTicker(m.opts.Interval)
+	defer ticker.Stop()
+	now := func() float64 { return float64(time.Now().UnixNano()) / 1e9 }
+	for {
+		select {
+		case <-ctx.Done():
+			_, _, err := m.AnalyzeInterval(now())
+			m.closeSegment(false)
+			return err
+		case rec, ok := <-recs:
+			if !ok {
+				_, _, err := m.AnalyzeInterval(now())
+				m.closeSegment(false)
+				select {
+				case e := <-errc:
+					return e
+				default:
+				}
+				return err
+			}
+			if err := m.Add(rec); err != nil {
+				return err
+			}
+		case <-ticker.C:
+			if _, _, err := m.AnalyzeInterval(now()); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// TcpdumpCommand builds the tcpdump invocation used for live capture.
+func TcpdumpCommand(ctx context.Context, iface, filter string, snaplen int) *exec.Cmd {
+	args := []string{"-i", iface, "-n", "-U", "-w", "-"}
+	if snaplen > 0 {
+		args = append(args, "-s", fmt.Sprint(snaplen))
+	}
+	if filter != "" {
+		args = append(args, filter)
+	}
+	return exec.CommandContext(ctx, "tcpdump", args...)
+}

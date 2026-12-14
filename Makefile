@@ -2,7 +2,7 @@
 
 BINARY_NAME := aegis
 BUILD_DIR   := build
-GO          := /usr/local/go/bin/go
+GO          ?= go
 
 build:
 	@mkdir -p $(BUILD_DIR)

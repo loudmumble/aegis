@@ -1,0 +1,37 @@
+# Example Aegis configuration. Every key is optional; omitted keys use the
+# defaults shown by `aegis config`. Unknown keys are rejected.
+# Environment variables OLLAMA_URL and AEGIS_MODEL override the ollama section.
+
+ollama:
+  base_url: "http://localhost:11434"
+  model: "llama3.2:latest"
+  temperature: 0.1
+  timeout: 120
+  max_tokens: 4096
+
+capture:
+  interface: "any"
+  bpf_filter: "tcp"
+  snap_length: 96
+  flow_timeout: 30.0
+  pcap_dir: "./aegis-data/pcap"
+
+cadence:
+  min_packets_for_analysis: 20
+  iat_bucket_ms: 5.0
+  human_jitter_threshold: 0.15
+  agent_regularity_threshold: 0.70
+  itt_window_size: 50
+  itt_profiles_dir: "./examples/profiles"
+
+rules:
+  rules_dir: "./examples/rules"
+  builtin_enabled: true
+
+alerts:
+  console_enabled: true
+  json_log_enabled: true
+  json_log_path: "./aegis-data/alerts.jsonl"
+  webhook_url: ""
+  webhook_enabled: false
+  min_severity: "low"

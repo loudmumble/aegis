@@ -8,24 +8,27 @@ import (
 )
 
 var configShowPath string
+var configFormat string
 
 var configCmd = &cobra.Command{
 	Use:   "config",
-	Short: "Show or export Aegis configuration",
-	Long:  "Display the current Aegis configuration (defaults or loaded from file) as JSON.",
+	Short: "Show the effective Aegis configuration",
+	Long: `Print the effective configuration: built-in defaults, overlaid with the config
+file (if given), overlaid with environment variables (OLLAMA_URL, AEGIS_MODEL).`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		var cfg config.AegisConfig
-		if configShowPath != "" {
-			loaded, err := config.FromFile(configShowPath)
-			if err != nil {
-				return fmt.Errorf("loading config: %w", err)
-			}
-			cfg = loaded
-		} else {
-			cfg = config.DefaultConfig()
+		cfg, err := config.Load(configShowPath)
+		if err != nil {
+			return fmt.Errorf("loading config: %w", err)
 		}
-
-		data, err := cfg.ToJSON()
+		var data string
+		switch configFormat {
+		case "yaml":
+			data, err = cfg.ToYAML()
+		case "json":
+			data, err = cfg.ToJSON()
+		default:
+			return fmt.Errorf("unknown --format %q (use yaml or json)", configFormat)
+		}
 		if err != nil {
 			return fmt.Errorf("serializing config: %w", err)
 		}
@@ -35,6 +38,7 @@ var configCmd = &cobra.Command{
 }
 
 func init() {
-	configCmd.Flags().StringVarP(&configShowPath, "file", "f", "", "Path to config JSON file to display")
+	configCmd.Flags().StringVarP(&configShowPath, "config", "c", "", "Path to aegis config file (YAML or JSON)")
+	configCmd.Flags().StringVar(&configFormat, "format", "yaml", "Output format: yaml or json")
 	rootCmd.AddCommand(configCmd)
 }
