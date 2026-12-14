@@ -40,17 +40,6 @@ func TestGenerateJSONUnavailable(t *testing.T) {
 	}
 }
 
-func TestReasonUnavailable(t *testing.T) {
-	cfg := config.DefaultOllamaConfig()
-	cfg.BaseURL = "http://127.0.0.1:99999"
-	client := NewClient(cfg)
-
-	_, err := client.Reason("test", "")
-	if err == nil {
-		t.Error("expected error for unavailable client")
-	}
-}
-
 func TestListModelsUnavailable(t *testing.T) {
 	cfg := config.DefaultOllamaConfig()
 	cfg.BaseURL = "http://127.0.0.1:99999"

@@ -5,31 +5,35 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/loudmumble/aegis/internal/version"
 	"github.com/spf13/cobra"
 )
 
-var version = "0.3.0"
-
 var rootCmd = &cobra.Command{
-	Use:   "aegis",
-	Short: "Aegis — Agentic Intrusion Detection System",
+	Use:          "aegis",
+	Version:      version.Version,
+	SilenceUsage: true,
+	Short:        "Aegis — Agentic Intrusion Detection System",
 	Long: `Aegis detects LLM-driven and agentic traffic patterns in network flows
-using cadence analysis, rule-based detection, and optional Ollama LLM reasoning.
+using packet-timing (cadence) analysis, rule-based detection, and optional
+Ollama LLM reasoning.
 
 Features:
-  - Inter-Token Timing (ITT) fingerprinting for LLM model identification
-  - C2 beaconing detection via cadence regularity analysis
-  - 9 built-in detection rules (high-regularity, model match, C2 patterns)
-  - Synthetic flow generation for testing (agent, human, mixed patterns)
-  - MCP stdio server for agentic tool integration
-  - Web dashboard with REST API for alert/rule/analysis monitoring`,
+  - pcap/pcapng analysis and live capture (via tcpdump)
+  - Cadence classification: agent / human / mixed (human→agent handoff)
+  - Timing-profile matching against configurable LLM and C2 profiles
+    (built-in profiles are illustrative and uncalibrated)
+  - 9 built-in detection rules plus custom YAML/JSON rules
+  - Synthetic pcap generation for testing (agent, human, mixed, beacon)
+  - Alerts to console, JSONL log and webhook
+  - MCP stdio server and read-only web dashboard`,
 }
 
 var versionCmd = &cobra.Command{
 	Use:   "version",
 	Short: "Print aegis version",
 	Run: func(cmd *cobra.Command, args []string) {
-		fmt.Fprintf(cmd.OutOrStdout(), "aegis v%s\n", version)
+		fmt.Fprintf(cmd.OutOrStdout(), "aegis v%s\n", version.Version)
 	},
 }
 

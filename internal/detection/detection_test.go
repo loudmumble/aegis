@@ -125,40 +125,71 @@ func TestComputeRegularity(t *testing.T) {
 	for i := range regular {
 		regular[i] = 45.0
 	}
-	reg := computeRegularity(regular)
+	reg := computeRegularity(regular, 5.0)
 	if reg < 0.8 {
 		t.Errorf("expected high regularity for uniform data, got %f", reg)
 	}
 
 	// Empty/insufficient
-	if computeRegularity(nil) != 0.0 {
+	if computeRegularity(nil, 5.0) != 0.0 {
 		t.Error("expected 0 for nil data")
 	}
-	if computeRegularity([]float64{1, 2}) != 0.0 {
+	if computeRegularity([]float64{1, 2}, 5.0) != 0.0 {
 		t.Error("expected 0 for insufficient data")
 	}
 }
 
-func TestComputeAutocorrelation(t *testing.T) {
-	// Perfectly regular should have high autocorrelation
-	regular := make([]float64, 100)
-	for i := range regular {
-		regular[i] = 45.0
+func TestComputePeriodicity(t *testing.T) {
+	var regular, poisson []capture.Packet
+	ts := 0.0
+	for i := 0; i < 200; i++ {
+		ts += 0.045
+		regular = append(regular, capture.Packet{Timestamp: ts})
 	}
-	ac := computeAutocorrelation(regular)
-	if ac < 0.9 {
-		t.Errorf("expected high autocorrelation for uniform data, got %f", ac)
+	// Deterministic exponential-ish gaps (Poisson-like arrivals)
+	ts = 0.0
+	x := uint64(12345)
+	for i := 0; i < 200; i++ {
+		x = x*6364136223846793005 + 1442695040888963407
+		u := float64(x>>11) / float64(1<<53)
+		ts += -math.Log(1-u) * 0.5
+		poisson = append(poisson, capture.Packet{Timestamp: ts})
 	}
-
-	// Insufficient
-	if computeAutocorrelation([]float64{1, 2}) != 0.0 {
+	if p := computePeriodicity(regular); p < 0.8 {
+		t.Errorf("expected high periodicity for a fixed-interval stream, got %f", p)
+	}
+	if p := computePeriodicity(poisson); p > 0.3 {
+		t.Errorf("expected low periodicity for Poisson arrivals, got %f", p)
+	}
+	if computePeriodicity(regular[:5]) != 0.0 {
 		t.Error("expected 0 for insufficient data")
+	}
+}
+
+func TestRegularityIsScaleFree(t *testing.T) {
+	tight := make([]float64, 200)
+	loose := make([]float64, 200)
+	for i := range tight {
+		tight[i] = 45 + float64(i%5-2)          // ±2ms around 45ms
+		loose[i] = 45 + float64((i*37)%90) - 44 // spread 1..90ms
+	}
+	rt, rl := computeRegularity(tight, 5.0), computeRegularity(loose, 5.0)
+	if rt <= rl {
+		t.Errorf("tight timing should score higher regularity: tight=%f loose=%f", rt, rl)
+	}
+	// Same relative spread at the beacon time scale scores similarly.
+	beacon := make([]float64, 200)
+	for i := range beacon {
+		beacon[i] = tight[i] * 100
+	}
+	if rb := computeRegularity(beacon, 5.0); math.Abs(rb-rt) > 0.15 {
+		t.Errorf("regularity should be comparable across time scales: 45ms=%f 4.5s=%f", rt, rb)
 	}
 }
 
 func TestFingerprintModel(t *testing.T) {
 	// 45ms ± 3ms should match ollama-local well
-	fps := fingerprintModel(45.0, 3.0)
+	fps := NewCadenceAnalyzer(config.DefaultCadenceConfig()).fingerprint(45.0, 3.0)
 	if len(fps) == 0 {
 		t.Fatal("expected at least one fingerprint match")
 	}
@@ -177,7 +208,7 @@ func TestFingerprintModel(t *testing.T) {
 
 func TestFingerprintModelNoMatch(t *testing.T) {
 	// Very unusual timing should have low matches
-	fps := fingerprintModel(500000.0, 100000.0)
+	fps := NewCadenceAnalyzer(config.DefaultCadenceConfig()).fingerprint(500000.0, 100000.0)
 	if len(fps) > 0 {
 		for _, fp := range fps {
 			if fp.Confidence > 0.5 {
@@ -594,65 +625,69 @@ func TestGetFloat(t *testing.T) {
 	}
 }
 
-func TestGetBool(t *testing.T) {
-	b, ok := getBool(true)
-	if !ok || !b {
-		t.Error("expected true")
-	}
-	_, ok = getBool("not bool")
-	if ok {
-		t.Error("expected false for string")
-	}
-}
-
-func TestGetString(t *testing.T) {
-	s, ok := getString("hello")
-	if !ok || s != "hello" {
-		t.Error("expected string conversion")
-	}
-	_, ok = getString(42)
-	if ok {
-		t.Error("expected false for int")
-	}
-}
-
 func TestComputeRegularityAllSame(t *testing.T) {
 	data := make([]float64, 100)
 	for i := range data {
 		data[i] = 42.0
 	}
-	reg := computeRegularity(data)
+	reg := computeRegularity(data, 5.0)
 	if reg < 0.99 {
 		t.Errorf("expected ~1.0 regularity for identical values, got %f", reg)
 	}
 }
 
-func TestComputeAutocorrelationPeriodic(t *testing.T) {
-	// Create periodic data: repeating pattern
-	data := make([]float64, 100)
-	for i := range data {
-		if i%2 == 0 {
-			data[i] = 40.0
-		} else {
-			data[i] = 50.0
-		}
+func TestClassifyMixedOnTransition(t *testing.T) {
+	analyzer := NewCadenceAnalyzer(config.DefaultCadenceConfig())
+	iats := make([]float64, 0, 150)
+	for i := 0; i < 50; i++ {
+		iats = append(iats, 500+float64((i*733)%4000)) // irregular human gaps
 	}
-	ac := computeAutocorrelation(data)
-	if ac < 0.5 {
-		t.Errorf("expected high autocorrelation for periodic data, got %f", ac)
+	for i := 0; i < 100; i++ {
+		iats = append(iats, 45+float64(i%3)) // regular token stream
+	}
+	idx := analyzer.detectTransition(iats)
+	if idx < 45 || idx > 55 {
+		t.Fatalf("expected transition near index 50, got %d", idx)
+	}
+	r := &CadenceResult{TransitionDetected: true, TransitionIndex: idx, CV: 2.0}
+	cls, conf, ev := analyzer.classify(r, iats)
+	if cls != ClassificationMixed || conf < 0.6 || len(ev) == 0 {
+		t.Errorf("expected mixed with evidence, got %s %.2f %v", cls, conf, ev)
 	}
 }
 
-func TestClassifyUnknownLowScores(t *testing.T) {
-	cfg := config.DefaultCadenceConfig()
-	analyzer := NewCadenceAnalyzer(cfg)
-	// All zeros should produce unknown
-	cls, conf, _ := analyzer.classify(0.5, 0.5, 0.5, nil, -1, 100, 50, make([]float64, 30))
-	// Should get some classification
-	if conf < 0 {
-		t.Error("confidence should not be negative")
+func TestSyntheticPatternsClassifyCorrectly(t *testing.T) {
+	want := map[string]CadenceClassification{
+		"agent": ClassificationAgent, "human": ClassificationHuman,
+		"mixed": ClassificationMixed, "beacon": ClassificationAgent,
 	}
-	_ = cls // valid
+	wantRule := map[string]string{"agent": "AEGIS-001", "mixed": "AEGIS-003", "beacon": "AEGIS-008"}
+	engine := NewRuleEngine("", true)
+	for pattern, cls := range want {
+		for seed := int64(0); seed < 25; seed++ {
+			flows, err := capture.GenerateTestFlowsSeed(pattern, seed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			results := NewCadenceAnalyzer(config.DefaultCadenceConfig()).AnalyzeFlows(flows)
+			if len(results) != 1 || results[0].Classification != cls {
+				t.Fatalf("%s seed %d: got %+v", pattern, seed, results)
+			}
+			matches := engine.EvaluateAll(results, flows)
+			if pattern == "human" && len(matches) > 0 {
+				t.Fatalf("human seed %d: unexpected rule matches %v", seed, matches[0].Rule.ID)
+			}
+			if r := wantRule[pattern]; r != "" {
+				found := false
+				for _, m := range matches {
+					found = found || m.Rule.ID == r
+				}
+				if !found {
+					t.Fatalf("%s seed %d: expected %s", pattern, seed, r)
+				}
+			}
+		}
+	}
 }
 
 func TestAgentFlowMeanIAT(t *testing.T) {
@@ -706,7 +741,7 @@ func TestEvaluateC2Beaconing(t *testing.T) {
 
 func TestModelFingerprintC2(t *testing.T) {
 	// C2-like timing at 5000ms ± 1000ms
-	fps := fingerprintModel(5000.0, 1000.0)
+	fps := NewCadenceAnalyzer(config.DefaultCadenceConfig()).fingerprint(5000.0, 1000.0)
 	foundC2 := false
 	for _, fp := range fps {
 		if len(fp.ModelName) > 3 && fp.ModelName[:3] == "c2:" {

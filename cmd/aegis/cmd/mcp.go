@@ -14,9 +14,10 @@ var mcpCmd = &cobra.Command{
 	Long: `Start the MCP (Model Context Protocol) JSON-RPC server on stdio.
 
 Available tools:
-  analyze  — Analyze synthetic flows for agentic traffic patterns
-  generate — Generate synthetic network flow data
-  rules    — List all detection rules`,
+  analyze  — Analyze a pcap/pcapng file (pcap_path) or a synthetic pattern;
+             read-only (no alert logs written); skip_llm defaults to true
+  generate — Generate synthetic traffic; writes a pcap only if output is set
+  rules    — List built-in and custom detection rules`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		fmt.Fprintln(os.Stderr, "aegis MCP server starting on stdio...")
 		return mcp.RunStdio()

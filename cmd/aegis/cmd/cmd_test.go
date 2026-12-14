@@ -2,57 +2,49 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/loudmumble/aegis/internal/version"
 	"github.com/spf13/pflag"
 )
 
 func resetCmdFlags() {
-	rootCmd.Flags().Set("help", "false")
-	for _, cmd := range rootCmd.Commands() {
-		cmd.Flags().Set("help", "false")
-		cmd.Flags().VisitAll(func(f *pflag.Flag) {
-			f.Value.Set(f.DefValue)
+	for _, c := range append(rootCmd.Commands(), rootCmd) {
+		c.Flags().VisitAll(func(f *pflag.Flag) {
+			if sv, ok := f.Value.(pflag.SliceValue); ok {
+				sv.Replace(nil)
+			} else {
+				f.Value.Set(f.DefValue)
+			}
+			f.Changed = false
 		})
 	}
-	// Reset analyze command flags explicitly to prevent state leaks
-	if c, _, err := rootCmd.Find([]string{"analyze"}); err == nil {
-		c.Flags().Set("pattern", "agent")
-		c.Flags().Set("skip-llm", "true")
-		c.Flags().Set("config", "")
-		c.Flags().Set("verbose", "false")
+}
+
+// inTempDir runs the test with the working directory set to a temp dir so
+// default ./aegis-data outputs never land in the source tree.
+func inTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
 	}
-	// Reset generate flags
-	if c, _, err := rootCmd.Find([]string{"generate"}); err == nil {
-		c.Flags().Set("pattern", "agent")
-	}
-	// Reset monitor flags
-	if c, _, err := rootCmd.Find([]string{"monitor"}); err == nil {
-		c.Flags().Set("interface", "any")
-		c.Flags().Set("filter", "tcp")
-		c.Flags().Set("interval", "10")
-		c.Flags().Set("config", "")
-		c.Flags().Set("skip-llm", "false")
-		c.Flags().Set("verbose", "false")
-	}
-	// Reset serve flags
-	if c, _, err := rootCmd.Find([]string{"serve"}); err == nil {
-		c.Flags().Set("addr", "127.0.0.1:8080")
-	}
-	// Reset config flags
-	if c, _, err := rootCmd.Find([]string{"config"}); err == nil {
-		c.Flags().Set("file", "")
-	}
+	t.Cleanup(func() { os.Chdir(old) })
+	t.Setenv("OLLAMA_URL", "http://127.0.0.1:1") // never reach a real Ollama
+	return dir
 }
 
 func executeCmd(args ...string) (string, string, error) {
 	stdout := &bytes.Buffer{}
 	stderr := &bytes.Buffer{}
-
 	resetCmdFlags()
-
 	rootCmd.SetOut(stdout)
 	rootCmd.SetErr(stderr)
 	rootCmd.SetArgs(args)
@@ -62,471 +54,332 @@ func executeCmd(args ...string) (string, string, error) {
 	return stdout.String(), stderr.String(), err
 }
 
-// === Root command tests ===
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestVersion(t *testing.T) {
 	stdout, _, err := executeCmd("version")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "aegis v") {
-		t.Errorf("expected version output, got: %s", stdout)
-	}
-}
-
-func TestHelp(t *testing.T) {
-	stdout, _, err := executeCmd("--help")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(stdout, "aegis") {
-		t.Errorf("expected help output, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "Available Commands") {
-		t.Errorf("expected 'Available Commands' in help, got: %s", stdout)
+	if !strings.Contains(stdout, "aegis v"+version.Version) {
+		t.Errorf("unexpected version output: %s", stdout)
 	}
 }
 
-func TestRootCmdUse(t *testing.T) {
-	if rootCmd.Use != "aegis" {
-		t.Errorf("expected root cmd use 'aegis', got %q", rootCmd.Use)
+func TestSubcommandsRegistered(t *testing.T) {
+	want := []string{"analyze", "generate", "rules", "monitor", "serve", "mcp", "config", "version"}
+	have := map[string]bool{}
+	for _, c := range rootCmd.Commands() {
+		have[c.Name()] = true
 	}
-}
-
-func TestRootCmdShort(t *testing.T) {
-	if rootCmd.Short == "" {
-		t.Error("root cmd short description is empty")
-	}
-}
-
-func TestRootCmdLong(t *testing.T) {
-	if rootCmd.Long == "" {
-		t.Error("root cmd long description is empty")
-	}
-}
-
-func TestGetRootCmd(t *testing.T) {
-	cmd := GetRootCmd()
-	if cmd == nil {
-		t.Fatal("GetRootCmd returned nil")
-	}
-	if cmd != rootCmd {
-		t.Error("GetRootCmd should return rootCmd")
-	}
-}
-
-func TestVersionString(t *testing.T) {
-	if version == "" {
-		t.Error("version string is empty")
-	}
-}
-
-// === Subcommand existence tests ===
-
-func TestSubcommandExists(t *testing.T) {
-	expected := map[string]bool{
-		"analyze":  false,
-		"generate": false,
-		"rules":    false,
-		"monitor":  false,
-		"serve":    false,
-		"mcp":      false,
-		"config":   false,
-		"version":  false,
-	}
-	for _, cmd := range rootCmd.Commands() {
-		if _, ok := expected[cmd.Name()]; ok {
-			expected[cmd.Name()] = true
-		}
-	}
-	for name, found := range expected {
-		if !found {
-			t.Errorf("subcommand %q not registered", name)
+	for _, w := range want {
+		if !have[w] {
+			t.Errorf("missing subcommand %s", w)
 		}
 	}
 }
 
-// === Analyze command tests ===
+func TestGenerateWritesPcapAndAnalyzeReadsIt(t *testing.T) {
+	inTempDir(t)
+	for _, p := range []string{"agent", "human", "mixed", "beacon"} {
+		out := p + ".pcap"
+		stdout, _, err := executeCmd("generate", "--pattern", p, "--output", out)
+		if err != nil {
+			t.Fatalf("generate %s: %v", p, err)
+		}
+		if !strings.Contains(stdout, "Wrote "+out) {
+			t.Errorf("generate output missing path: %s", stdout)
+		}
+		if fi, err := os.Stat(out); err != nil || fi.Size() < 1000 {
+			t.Fatalf("expected pcap %s to exist: %v", out, err)
+		}
+	}
 
-func TestAnalyzeHelp(t *testing.T) {
-	stdout, _, err := executeCmd("analyze", "--help")
+	cases := map[string]string{
+		"agent.pcap":  "AEGIS-001",
+		"mixed.pcap":  "AEGIS-003",
+		"beacon.pcap": "AEGIS-008",
+	}
+	for file, rule := range cases {
+		stdout, _, err := executeCmd("analyze", file, "--skip-llm")
+		if err != nil {
+			t.Fatalf("analyze %s: %v", file, err)
+		}
+		if !strings.Contains(stdout, rule) {
+			t.Errorf("analyze %s: expected %s in output:\n%s", file, rule, stdout)
+		}
+		if !strings.Contains(stdout, "Source: "+file) {
+			t.Errorf("analyze %s: output does not name the file", file)
+		}
+	}
+	stdout, _, err := executeCmd("analyze", "human.pcap", "--skip-llm")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "analyze") {
-		t.Errorf("expected analyze in help, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "--pattern") {
-		t.Errorf("expected --pattern flag, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "--skip-llm") {
-		t.Errorf("expected --skip-llm flag, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "--config") {
-		t.Errorf("expected --config flag, got: %s", stdout)
+	if !strings.Contains(stdout, "No rules triggered") {
+		t.Errorf("human traffic should not trigger rules:\n%s", stdout)
 	}
 }
 
-func TestAnalyzeAgent(t *testing.T) {
-	stdout, _, err := executeCmd("analyze", "--pattern", "agent")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestGenerateDefaultOutput(t *testing.T) {
+	dir := inTempDir(t)
+	if _, _, err := executeCmd("generate"); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "agent") {
-		t.Errorf("expected agent pattern in output, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "Flows:") {
-		t.Errorf("expected Flows count in output, got: %s", stdout)
+	if _, err := os.Stat(filepath.Join(dir, "aegis-data", "test.pcap")); err != nil {
+		t.Errorf("expected default output ./aegis-data/test.pcap: %v", err)
 	}
 }
 
-func TestAnalyzeHuman(t *testing.T) {
-	stdout, _, err := executeCmd("analyze", "--pattern", "human")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestGenerateInvalidPattern(t *testing.T) {
+	inTempDir(t)
+	if _, _, err := executeCmd("generate", "--pattern", "bogus", "-o", "x.pcap"); err == nil {
+		t.Error("expected error for invalid pattern")
 	}
-	if !strings.Contains(stdout, "human") {
-		t.Errorf("expected human pattern in output, got: %s", stdout)
-	}
-}
-
-func TestAnalyzeMixed(t *testing.T) {
-	stdout, _, err := executeCmd("analyze", "--pattern", "mixed")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(stdout, "mixed") {
-		t.Errorf("expected mixed pattern in output, got: %s", stdout)
+	if _, err := os.Stat("x.pcap"); err == nil {
+		t.Error("no file should be written for an invalid pattern")
 	}
 }
 
-func TestAnalyzeVerbose(t *testing.T) {
-	stdout, _, err := executeCmd("analyze", "--pattern", "agent", "--verbose")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	// Verbose mode should include JSON output
-	if !strings.Contains(stdout, "flows_extracted") {
-		t.Errorf("expected JSON output in verbose mode, got: %s", stdout)
+func TestAnalyzeMissingFileFails(t *testing.T) {
+	inTempDir(t)
+	if _, _, err := executeCmd("analyze", "/nonexistent/capture.pcap"); err == nil {
+		t.Fatal("expected an error for a missing capture file (must not fall back to synthetic data)")
 	}
 }
 
-func TestAnalyzeDefaultPattern(t *testing.T) {
-	stdout, _, err := executeCmd("analyze")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(stdout, "agent") {
-		t.Errorf("expected default agent pattern, got: %s", stdout)
+func TestAnalyzeRejectsPathAndPattern(t *testing.T) {
+	inTempDir(t)
+	executeCmd("generate", "-o", "a.pcap")
+	if _, _, err := executeCmd("analyze", "a.pcap", "--pattern", "human"); err == nil {
+		t.Error("expected error when both PCAP_PATH and --pattern are given")
 	}
 }
 
-func TestAnalyzeCadenceOutput(t *testing.T) {
-	stdout, _, err := executeCmd("analyze", "--pattern", "agent")
+func TestAnalyzeSyntheticPattern(t *testing.T) {
+	inTempDir(t)
+	stdout, _, err := executeCmd("analyze", "--pattern", "mixed", "--skip-llm")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "Cadence Classification") {
-		t.Errorf("expected cadence classification output, got: %s", stdout)
+	if !strings.Contains(stdout, "synthetic:mixed") || !strings.Contains(stdout, "mixed      1") {
+		t.Errorf("unexpected output:\n%s", stdout)
 	}
 }
 
-func TestAnalyzeShowsRuleStatus(t *testing.T) {
-	stdout, _, err := executeCmd("analyze", "--pattern", "agent")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestAnalyzeWritesAlertAndAnalysisLogs(t *testing.T) {
+	dir := inTempDir(t)
+	executeCmd("generate", "-o", "a.pcap")
+	if _, _, err := executeCmd("analyze", "a.pcap", "--skip-llm"); err != nil {
+		t.Fatal(err)
 	}
-	// Should show either rule matches or "No rules triggered"
-	hasRules := strings.Contains(stdout, "Rule Matches") || strings.Contains(stdout, "No rules triggered")
-	if !hasRules {
-		t.Errorf("expected rule status in output, got: %s", stdout)
+	data, err := os.ReadFile(filepath.Join(dir, "aegis-data", "alerts.jsonl"))
+	if err != nil {
+		t.Fatalf("alerts log not written: %v", err)
+	}
+	var alert map[string]interface{}
+	if err := json.Unmarshal(bytes.Split(data, []byte("\n"))[0], &alert); err != nil {
+		t.Fatal(err)
+	}
+	if alert["source"] != "a.pcap" || alert["type"] != "agent" {
+		t.Errorf("unexpected alert: %v", alert)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "aegis-data", "analyses.jsonl")); err != nil {
+		t.Errorf("analyses log not written: %v", err)
 	}
 }
 
-// === Generate command tests ===
-
-func TestGenerateHelp(t *testing.T) {
-	stdout, _, err := executeCmd("generate", "--help")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestAnalyzeJSONLogDisabledWritesNothing(t *testing.T) {
+	dir := inTempDir(t)
+	executeCmd("generate", "-o", "a.pcap")
+	os.RemoveAll(filepath.Join(dir, "aegis-data"))
+	writeFile(t, "cfg.yaml", "alerts:\n  json_log_enabled: false\n")
+	if _, _, err := executeCmd("analyze", "a.pcap", "--skip-llm", "-c", "cfg.yaml"); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "generate") {
-		t.Errorf("expected generate in help, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "--pattern") {
-		t.Errorf("expected --pattern flag, got: %s", stdout)
+	if _, err := os.Stat(filepath.Join(dir, "aegis-data")); err == nil {
+		t.Error("aegis-data should not be created when the JSON log is disabled")
 	}
 }
 
-func TestGenerateAgent(t *testing.T) {
-	stdout, _, err := executeCmd("generate", "--pattern", "agent")
+func TestAnalyzeJSONOutput(t *testing.T) {
+	inTempDir(t)
+	executeCmd("generate", "-o", "a.pcap")
+	stdout, _, err := executeCmd("analyze", "a.pcap", "--skip-llm", "--json")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "agent") {
-		t.Errorf("expected agent in output, got: %s", stdout)
+	var out map[string]interface{}
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("stdout is not pure JSON: %v\n%s", err, stdout)
 	}
-	if !strings.Contains(stdout, "Flows:") {
-		t.Errorf("expected Flows count, got: %s", stdout)
+	if out["flows_analyzed"].(float64) != 1 {
+		t.Errorf("unexpected summary: %v", out)
 	}
 }
 
-func TestGenerateHuman(t *testing.T) {
-	stdout, _, err := executeCmd("generate", "--pattern", "human")
+func TestAnalyzeUsesLLMWhenAvailable(t *testing.T) {
+	inTempDir(t)
+	var chatCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			w.Write([]byte(`{"models":[]}`))
+		case "/api/chat":
+			chatCalls++
+			w.Write([]byte(`{"message":{"content":"{\"severity\":\"high\",\"classification\":\"suspicious_automation\",\"summary\":\"fake verdict\",\"confidence\":0.8}"}}`))
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_URL", srv.URL)
+	executeCmd("generate", "-o", "a.pcap")
+	stdout, _, err := executeCmd("analyze", "a.pcap")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "human") {
-		t.Errorf("expected human in output, got: %s", stdout)
+	if chatCalls != 1 || !strings.Contains(stdout, "fake verdict") {
+		t.Errorf("expected one LLM call and the verdict in output (calls=%d):\n%s", chatCalls, stdout)
+	}
+
+	// --skip-llm must not call the LLM.
+	chatCalls = 0
+	if _, _, err := executeCmd("analyze", "a.pcap", "--skip-llm"); err != nil {
+		t.Fatal(err)
+	}
+	if chatCalls != 0 {
+		t.Error("--skip-llm still called the LLM")
 	}
 }
 
-func TestGenerateMixed(t *testing.T) {
-	stdout, _, err := executeCmd("generate", "--pattern", "mixed")
+func TestAnalyzeLLMUnavailableStillSucceeds(t *testing.T) {
+	inTempDir(t)
+	executeCmd("generate", "-o", "a.pcap")
+	stdout, _, err := executeCmd("analyze", "a.pcap")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "mixed") {
-		t.Errorf("expected mixed in output, got: %s", stdout)
+	if !strings.Contains(stdout, "LLM threat analysis unavailable") {
+		t.Errorf("expected unavailable notice:\n%s", stdout)
 	}
 }
 
-func TestGenerateShowsFlowDetails(t *testing.T) {
-	stdout, _, err := executeCmd("generate", "--pattern", "agent")
+func TestRulesListsBuiltinAndCustom(t *testing.T) {
+	inTempDir(t)
+	writeFile(t, "rules/custom.yaml", `
+- id: CUSTOM-1
+  name: Slow agent
+  severity: low
+  conditions:
+    classification: agent
+- id: BAD-1
+  name: Typo
+  severity: low
+  conditions:
+    clasification: agent
+`)
+	writeFile(t, "cfg.yaml", "rules:\n  rules_dir: ./rules\n")
+	stdout, stderr, err := executeCmd("rules", "-c", "cfg.yaml")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "Flow 1:") {
-		t.Errorf("expected flow details, got: %s", stdout)
+	if !strings.Contains(stdout, "AEGIS-009") || !strings.Contains(stdout, "CUSTOM-1") || !strings.Contains(stdout, "10 rules loaded") {
+		t.Errorf("expected built-in and custom rules:\n%s", stdout)
 	}
-	if !strings.Contains(stdout, "packets") {
-		t.Errorf("expected packet count in flow details, got: %s", stdout)
-	}
+	_ = stderr // load errors go to the process stderr
 }
 
-func TestGenerateShowsRunCommand(t *testing.T) {
-	stdout, _, err := executeCmd("generate", "--pattern", "agent")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(stdout, "Run: aegis analyze") {
-		t.Errorf("expected run suggestion, got: %s", stdout)
-	}
-}
-
-// === Rules command tests ===
-
-func TestRulesHelp(t *testing.T) {
-	stdout, _, err := executeCmd("rules", "--help")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(stdout, "rules") {
-		t.Errorf("expected rules in help, got: %s", stdout)
-	}
-}
-
-func TestRulesOutput(t *testing.T) {
+func TestRulesBuiltinOnly(t *testing.T) {
+	inTempDir(t)
 	stdout, _, err := executeCmd("rules")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "Detection Rules") {
-		t.Errorf("expected Detection Rules header, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "rules loaded") {
-		t.Errorf("expected rules count, got: %s", stdout)
+	if !strings.Contains(stdout, "9 rules loaded") {
+		t.Errorf("expected 9 built-in rules:\n%s", stdout)
 	}
 }
 
-func TestRulesShowsSeverity(t *testing.T) {
-	stdout, _, err := executeCmd("rules")
+func TestConfigShowsYAMLAndJSON(t *testing.T) {
+	inTempDir(t)
+	stdout, _, err := executeCmd("config")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "Severity") {
-		t.Errorf("expected Severity column, got: %s", stdout)
+	for _, k := range []string{"ollama:", "capture:", "cadence:", "rules:", "alerts:"} {
+		if !strings.Contains(stdout, k) {
+			t.Errorf("expected %s in YAML output", k)
+		}
 	}
-}
-
-func TestRulesShowsID(t *testing.T) {
-	stdout, _, err := executeCmd("rules")
+	stdout, _, err = executeCmd("config", "--format", "json")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "ID") {
-		t.Errorf("expected ID column, got: %s", stdout)
+	var m map[string]interface{}
+	if err := json.Unmarshal([]byte(stdout), &m); err != nil {
+		t.Errorf("expected JSON: %v", err)
 	}
 }
 
-// === Monitor command tests ===
+func TestConfigFileAndEnvPrecedence(t *testing.T) {
+	inTempDir(t)
+	writeFile(t, "cfg.yaml", "ollama:\n  base_url: http://from-file:1\n  model: file-model\n")
+	t.Setenv("AEGIS_MODEL", "env-model")
+	t.Setenv("OLLAMA_URL", "")
+	stdout, _, err := executeCmd("config", "-c", "cfg.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout, "http://from-file:1") || !strings.Contains(stdout, "env-model") {
+		t.Errorf("expected file base_url and env model:\n%s", stdout)
+	}
+}
 
-func TestMonitorHelp(t *testing.T) {
+func TestConfigRejectsUnknownKeys(t *testing.T) {
+	inTempDir(t)
+	writeFile(t, "cfg.yaml", "alerts:\n  min_severty: high\n")
+	if _, _, err := executeCmd("config", "-c", "cfg.yaml"); err == nil {
+		t.Error("expected error for misspelled key")
+	}
+}
+
+func TestMonitorHelpDescribesTcpdump(t *testing.T) {
 	stdout, _, err := executeCmd("monitor", "--help")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "monitor") {
-		t.Errorf("expected monitor in help, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "--interface") {
-		t.Errorf("expected --interface flag, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "--filter") {
-		t.Errorf("expected --filter flag, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "--interval") {
-		t.Errorf("expected --interval flag, got: %s", stdout)
+	if !strings.Contains(stdout, "tcpdump") || !strings.Contains(stdout, "--preserve") {
+		t.Errorf("unexpected help:\n%s", stdout)
 	}
 }
 
-func TestMonitorRun(t *testing.T) {
-	stdout, _, err := executeCmd("monitor")
+func TestMonitorWithoutTcpdumpFails(t *testing.T) {
+	inTempDir(t)
+	t.Setenv("PATH", t.TempDir())
+	if _, _, err := executeCmd("monitor", "-i", "lo"); err == nil || !strings.Contains(err.Error(), "tcpdump") {
+		t.Errorf("expected a tcpdump-not-found error, got %v", err)
+	}
+}
+
+func TestExampleConfigLoads(t *testing.T) {
+	root, _ := filepath.Abs("../../..")
+	old, _ := os.Getwd()
+	os.Chdir(root)
+	defer os.Chdir(old)
+	t.Setenv("OLLAMA_URL", "")
+	t.Setenv("AEGIS_MODEL", "")
+	stdout, stderr, err := executeCmd("rules", "-c", "examples/aegis.yaml")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "Live Monitor") {
-		t.Errorf("expected Live Monitor header, got: %s", stdout)
+	if !strings.Contains(stdout, "CUSTOM-001") || !strings.Contains(stdout, "CUSTOM-002") || !strings.Contains(stdout, "11 rules loaded") {
+		t.Errorf("example rules not loaded:\n%s%s", stdout, stderr)
 	}
-	if !strings.Contains(stdout, "Interface:") {
-		t.Errorf("expected interface info, got: %s", stdout)
-	}
-}
-
-func TestMonitorCustomInterface(t *testing.T) {
-	stdout, _, err := executeCmd("monitor", "--interface", "eth0")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(stdout, "eth0") {
-		t.Errorf("expected eth0 in output, got: %s", stdout)
-	}
-}
-
-func TestMonitorCustomFilter(t *testing.T) {
-	stdout, _, err := executeCmd("monitor", "--filter", "udp")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(stdout, "udp") {
-		t.Errorf("expected udp filter in output, got: %s", stdout)
-	}
-}
-
-// === Serve command tests ===
-
-func TestServeHelp(t *testing.T) {
-	stdout, _, err := executeCmd("serve", "--help")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(stdout, "serve") {
-		t.Errorf("expected serve in help, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "--addr") {
-		t.Errorf("expected --addr flag, got: %s", stdout)
-	}
-}
-
-// === MCP command tests ===
-
-func TestMcpHelp(t *testing.T) {
-	stdout, _, err := executeCmd("mcp", "--help")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(stdout, "mcp") {
-		t.Errorf("expected mcp in help, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "MCP") {
-		t.Errorf("expected MCP in help, got: %s", stdout)
-	}
-}
-
-// === Config command tests ===
-
-func TestConfigHelp(t *testing.T) {
-	stdout, _, err := executeCmd("config", "--help")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(stdout, "config") {
-		t.Errorf("expected config in help, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "--file") {
-		t.Errorf("expected --file flag, got: %s", stdout)
-	}
-}
-
-func TestConfigDefault(t *testing.T) {
-	stdout, _, err := executeCmd("config")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	// Should contain JSON config output
-	if !strings.Contains(stdout, "ollama") {
-		t.Errorf("expected ollama in config output, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "capture") {
-		t.Errorf("expected capture in config output, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "cadence") {
-		t.Errorf("expected cadence in config output, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "rules") {
-		t.Errorf("expected rules in config output, got: %s", stdout)
-	}
-	if !strings.Contains(stdout, "alerts") {
-		t.Errorf("expected alerts in config output, got: %s", stdout)
-	}
-}
-
-func TestConfigIsValidJSON(t *testing.T) {
-	stdout, _, err := executeCmd("config")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	trimmed := strings.TrimSpace(stdout)
-	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
-		t.Errorf("expected JSON object, got: %s", trimmed[:min(100, len(trimmed))])
-	}
-}
-
-func TestConfigFromFileMissing(t *testing.T) {
-	_, _, err := executeCmd("config", "--file", "/nonexistent/config.json")
-	if err == nil {
-		t.Error("expected error for missing config file")
-	}
-}
-
-// === Help description tests ===
-
-func TestHelpContainsIDS(t *testing.T) {
-	stdout, _, _ := executeCmd("--help")
-	lower := strings.ToLower(stdout)
-	if !strings.Contains(lower, "agentic") {
-		t.Errorf("expected 'agentic' in help, got: %s", stdout)
-	}
-}
-
-func TestHelpContainsCadence(t *testing.T) {
-	stdout, _, _ := executeCmd("--help")
-	lower := strings.ToLower(stdout)
-	if !strings.Contains(lower, "cadence") {
-		t.Errorf("expected 'cadence' in help, got: %s", stdout)
-	}
-}
-
-func TestHelpContainsMCP(t *testing.T) {
-	stdout, _, _ := executeCmd("--help")
-	if !strings.Contains(stdout, "MCP") {
-		t.Errorf("expected MCP in help, got: %s", stdout)
-	}
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

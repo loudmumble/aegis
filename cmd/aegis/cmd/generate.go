@@ -2,49 +2,55 @@ package cmd
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/loudmumble/aegis/internal/capture"
 	"github.com/spf13/cobra"
 )
 
 var generatePattern string
+var generateOutput string
+var generateSeed int64
 
 var generateCmd = &cobra.Command{
 	Use:   "generate",
-	Short: "Generate synthetic network flow data for testing",
-	Long: `Generate synthetic network flows for testing cadence detection.
+	Short: "Generate a synthetic pcap file for testing detection",
+	Long: `Generate a synthetic single-session TCP capture with a controlled timing pattern
+and write it as a pcap file (Ethernet/IPv4/TCP, zero-filled payloads).
 
 Patterns:
-  agent  — Regular, low-jitter timing (LLM-driven)
-  human  — Irregular, high-jitter timing (human interaction)
-  mixed  — Combination of agent and human patterns`,
+  agent  — LLM-style token streaming: server data every ~45ms ± 3ms
+  human  — think time (exponential, mean 2s) and 50ms–2s response delays
+  mixed  — 50 human exchanges, then agent streaming (human→agent handoff)
+  beacon — client callback every 5s ± 10% (C2 beaconing)
+
+Output is deterministic for a given --seed.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		capture.ResetPseudoSeed()
-		flows, err := capture.GenerateTestFlows(generatePattern)
+		pkts, err := capture.GeneratePackets(generatePattern, generateSeed)
 		if err != nil {
-			return fmt.Errorf("generating flows: %w", err)
+			return err
 		}
-
-		totalPkts := 0
-		for _, f := range flows {
-			totalPkts += f.PacketCount()
+		if dir := filepath.Dir(generateOutput); dir != "" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return err
+			}
 		}
-
-		fmt.Fprintf(cmd.OutOrStdout(), "Generated %s traffic:\n", generatePattern)
-		fmt.Fprintf(cmd.OutOrStdout(), "  Flows: %d\n", len(flows))
-		fmt.Fprintf(cmd.OutOrStdout(), "  Total packets: %d\n", totalPkts)
-
-		for i, f := range flows {
-			fmt.Fprintf(cmd.OutOrStdout(), "  Flow %d: %s (%d packets, %.1fs)\n",
-				i+1, f.Key.String(), f.PacketCount(), f.Duration())
+		if err := capture.WritePcapFile(generateOutput, pkts); err != nil {
+			return fmt.Errorf("writing %s: %w", generateOutput, err)
 		}
-
-		fmt.Fprintf(cmd.OutOrStdout(), "\nRun: aegis analyze --pattern %s\n", generatePattern)
+		out := cmd.OutOrStdout()
+		first, last := pkts[0].Timestamp, pkts[len(pkts)-1].Timestamp
+		fmt.Fprintf(out, "Generated %s traffic (seed %d): %d packets, %.1fs\n", generatePattern, generateSeed, len(pkts), last-first)
+		fmt.Fprintf(out, "Wrote %s\n", generateOutput)
+		fmt.Fprintf(out, "\nRun: aegis analyze %s --skip-llm\n", generateOutput)
 		return nil
 	},
 }
 
 func init() {
-	generateCmd.Flags().StringVarP(&generatePattern, "pattern", "p", "agent", "Traffic pattern (agent, human, mixed)")
+	generateCmd.Flags().StringVarP(&generatePattern, "pattern", "p", "agent", "Traffic pattern ("+patternList()+")")
+	generateCmd.Flags().StringVarP(&generateOutput, "output", "o", "./aegis-data/test.pcap", "Output pcap path")
+	generateCmd.Flags().Int64Var(&generateSeed, "seed", capture.DefaultSeed, "RNG seed")
 	rootCmd.AddCommand(generateCmd)
 }

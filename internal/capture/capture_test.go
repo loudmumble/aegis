@@ -282,7 +282,6 @@ func TestStats(t *testing.T) {
 }
 
 func TestGenerateTestFlowsAgent(t *testing.T) {
-	ResetPseudoSeed()
 	flows, err := GenerateTestFlows("agent")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -300,7 +299,6 @@ func TestGenerateTestFlowsAgent(t *testing.T) {
 }
 
 func TestGenerateTestFlowsHuman(t *testing.T) {
-	ResetPseudoSeed()
 	flows, err := GenerateTestFlows("human")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -311,7 +309,6 @@ func TestGenerateTestFlowsHuman(t *testing.T) {
 }
 
 func TestGenerateTestFlowsMixed(t *testing.T) {
-	ResetPseudoSeed()
 	flows, err := GenerateTestFlows("mixed")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -377,12 +374,14 @@ func TestMultipleFlowsSameTracker(t *testing.T) {
 	}
 }
 
-func TestResetPseudoSeed(t *testing.T) {
-	ResetPseudoSeed()
-	v1 := pseudoRandFloat()
-	ResetPseudoSeed()
-	v2 := pseudoRandFloat()
-	if v1 != v2 {
-		t.Error("expected same value after seed reset")
+func TestGenerateDeterministic(t *testing.T) {
+	a, _ := GeneratePackets("agent", 7)
+	b, _ := GeneratePackets("agent", 7)
+	c, _ := GeneratePackets("agent", 8)
+	if len(a) != len(b) || a[10] != b[10] {
+		t.Error("expected identical output for the same seed")
+	}
+	if a[10] == c[10] {
+		t.Error("expected different output for a different seed")
 	}
 }

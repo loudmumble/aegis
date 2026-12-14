@@ -11,23 +11,29 @@ import (
 	"github.com/loudmumble/aegis/internal/capture"
 	"github.com/loudmumble/aegis/internal/config"
 	"github.com/loudmumble/aegis/internal/detection"
+	"github.com/loudmumble/aegis/internal/pipeline"
+	"github.com/loudmumble/aegis/internal/version"
 )
 
-// Version is the MCP server version.
-const ServerVersion = "0.3.0"
+// ServerVersion is the MCP server version.
+const ServerVersion = version.Version
 
 // Tool definitions for MCP.
 var tools = []map[string]interface{}{
 	{
 		"name":        "analyze",
-		"description": "Analyze synthetic network flows for agentic traffic patterns using cadence analysis and rule evaluation.",
+		"description": "Run the Aegis detection pipeline (cadence analysis, rules, optional Ollama threat analysis) on a pcap/pcapng file, or on a synthetic traffic pattern when no file is given. Read-only: does not write alert logs.",
 		"inputSchema": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
+				"pcap_path": map[string]interface{}{
+					"type":        "string",
+					"description": "Path to a .pcap or .pcapng file to analyze. If omitted, a synthetic flow for `pattern` is analyzed.",
+				},
 				"pattern": map[string]interface{}{
 					"type":        "string",
-					"enum":        []string{"agent", "human", "mixed"},
-					"description": "Traffic pattern to analyze.",
+					"enum":        capture.Patterns,
+					"description": "Synthetic traffic pattern (used only when pcap_path is omitted).",
 					"default":     "agent",
 				},
 				"skip_llm": map[string]interface{}{
@@ -35,21 +41,33 @@ var tools = []map[string]interface{}{
 					"description": "Skip LLM threat analysis (cadence + rules only).",
 					"default":     true,
 				},
+				"config_path": map[string]interface{}{
+					"type":        "string",
+					"description": "Optional Aegis YAML/JSON config file.",
+				},
 			},
 			"required": []string{},
 		},
 	},
 	{
 		"name":        "generate",
-		"description": "Generate synthetic network flow data for testing cadence detection.",
+		"description": "Generate synthetic traffic for a pattern. Writes a pcap file only when `output` is given.",
 		"inputSchema": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
 				"pattern": map[string]interface{}{
 					"type":        "string",
-					"enum":        []string{"agent", "human", "mixed"},
+					"enum":        capture.Patterns,
 					"description": "Traffic pattern to simulate.",
 					"default":     "agent",
+				},
+				"output": map[string]interface{}{
+					"type":        "string",
+					"description": "Optional path for the generated .pcap file.",
+				},
+				"seed": map[string]interface{}{
+					"type":        "integer",
+					"description": "RNG seed (default 42).",
 				},
 			},
 			"required": []string{},
@@ -57,11 +75,16 @@ var tools = []map[string]interface{}{
 	},
 	{
 		"name":        "rules",
-		"description": "List all loaded Aegis detection rules.",
+		"description": "List loaded Aegis detection rules (built-in plus custom rules from the configured rules directory).",
 		"inputSchema": map[string]interface{}{
-			"type":       "object",
-			"properties": map[string]interface{}{},
-			"required":   []string{},
+			"type": "object",
+			"properties": map[string]interface{}{
+				"config_path": map[string]interface{}{
+					"type":        "string",
+					"description": "Optional Aegis YAML/JSON config file.",
+				},
+			},
+			"required": []string{},
 		},
 	},
 }
@@ -84,7 +107,12 @@ func RunServer(reader io.Reader, writer io.Writer) error {
 		}
 
 		method, _ := request["method"].(string)
-		id := request["id"]
+		id, hasID := request["id"]
+		if !hasID {
+			// JSON-RPC notification (e.g. notifications/initialized,
+			// notifications/cancelled): never answered.
+			continue
+		}
 
 		switch method {
 		case "initialize":
@@ -97,8 +125,8 @@ func RunServer(reader io.Reader, writer io.Writer) error {
 				},
 			})
 
-		case "notifications/initialized":
-			// No response needed
+		case "ping":
+			writeResult(writer, id, map[string]interface{}{})
 
 		case "tools/list":
 			writeResult(writer, id, map[string]interface{}{
@@ -119,6 +147,7 @@ func RunServer(reader io.Reader, writer io.Writer) error {
 					"content": []map[string]interface{}{
 						{"type": "text", "text": fmt.Sprintf("Error: %v", err)},
 					},
+					"isError": true,
 				})
 			} else {
 				resultJSON, _ := json.MarshalIndent(result, "", "  ")
@@ -150,68 +179,48 @@ func callTool(name string, args map[string]interface{}) (map[string]interface{},
 	}
 }
 
-func runAnalyze(args map[string]interface{}) (map[string]interface{}, error) {
-	pattern, _ := args["pattern"].(string)
-	if pattern == "" {
-		pattern = "agent"
-	}
+func loadConfig(args map[string]interface{}) (config.AegisConfig, error) {
+	path, _ := args["config_path"].(string)
+	return config.Load(path)
+}
 
-	capture.ResetPseudoSeed()
-	flows, err := capture.GenerateTestFlows(pattern)
+func runAnalyze(args map[string]interface{}) (map[string]interface{}, error) {
+	cfg, err := loadConfig(args)
 	if err != nil {
 		return nil, err
 	}
-
-	if len(flows) == 0 {
-		return map[string]interface{}{
-			"status":  "completed",
-			"message": "No flows generated.",
-			"flows":   0,
-		}, nil
+	skipLLM := true
+	if v, ok := args["skip_llm"].(bool); ok {
+		skipLLM = v
 	}
 
-	cfg := config.DefaultConfig()
-
-	totalPkts := 0
-	for _, f := range flows {
-		totalPkts += f.PacketCount()
-	}
-
-	// Cadence analysis
-	analyzer := detection.NewCadenceAnalyzer(cfg.Cadence)
-	cadenceResults := analyzer.AnalyzeFlows(flows)
-
-	cadenceSummary := map[string]int{}
-	for _, r := range cadenceResults {
-		cadenceSummary[string(r.Classification)]++
-	}
-
-	suspiciousCount := 0
-	for _, r := range cadenceResults {
-		if r.Classification == detection.ClassificationAgent || r.Classification == detection.ClassificationMixed {
-			suspiciousCount++
+	var flows []*capture.NetworkFlow
+	source := ""
+	if path, _ := args["pcap_path"].(string); path != "" {
+		flows, _, err = capture.FlowsFromFile(path, cfg.Capture.FlowTimeout)
+		if err != nil {
+			return nil, err
 		}
+		source = path
+	} else {
+		pattern, _ := args["pattern"].(string)
+		if pattern == "" {
+			pattern = "agent"
+		}
+		flows, err = capture.GenerateTestFlows(pattern)
+		if err != nil {
+			return nil, err
+		}
+		source = "synthetic:" + pattern
 	}
 
-	// Rule evaluation
-	engine := detection.NewRuleEngine(cfg.Rules.RulesDir, cfg.Rules.BuiltinEnabled)
-	ruleMatches := engine.EvaluateAll(cadenceResults, flows)
-
-	ruleMatchData := make([]map[string]interface{}, 0, len(ruleMatches))
-	for _, m := range ruleMatches {
-		ruleMatchData = append(ruleMatchData, m.ToDict())
+	res, err := pipeline.Run(flows, cfg, pipeline.Options{SkipLLM: skipLLM, Source: source})
+	if err != nil {
+		return nil, err
 	}
-
-	return map[string]interface{}{
-		"status":                 "completed",
-		"pattern":                pattern,
-		"flows_extracted":        len(flows),
-		"total_packets":          totalPkts,
-		"cadence_classification": cadenceSummary,
-		"suspicious_flows":       suspiciousCount,
-		"rule_matches":           ruleMatchData,
-		"alerts_generated":       len(ruleMatches),
-	}, nil
+	out := res.Summary()
+	out["status"] = "completed"
+	return out, nil
 }
 
 func runGenerate(args map[string]interface{}) (map[string]interface{}, error) {
@@ -219,42 +228,55 @@ func runGenerate(args map[string]interface{}) (map[string]interface{}, error) {
 	if pattern == "" {
 		pattern = "agent"
 	}
-
-	capture.ResetPseudoSeed()
-	flows, err := capture.GenerateTestFlows(pattern)
+	seed := capture.DefaultSeed
+	if v, ok := args["seed"].(float64); ok {
+		seed = int64(v)
+	}
+	pkts, err := capture.GeneratePackets(pattern, seed)
 	if err != nil {
 		return nil, err
 	}
-
-	totalPkts := 0
-	for _, f := range flows {
-		totalPkts += f.PacketCount()
-	}
-
-	return map[string]interface{}{
+	out := map[string]interface{}{
 		"status":        "completed",
 		"pattern":       pattern,
-		"flows":         len(flows),
-		"total_packets": totalPkts,
-	}, nil
+		"seed":          seed,
+		"total_packets": len(pkts),
+	}
+	if path, _ := args["output"].(string); path != "" {
+		if err := capture.WritePcapFile(path, pkts); err != nil {
+			return nil, err
+		}
+		out["output"] = path
+	}
+	return out, nil
 }
 
 func runRules(args map[string]interface{}) (map[string]interface{}, error) {
-	rules := detection.BuiltinRules()
-	rulesList := make([]map[string]interface{}, 0, len(rules))
-	for _, r := range rules {
+	cfg, err := loadConfig(args)
+	if err != nil {
+		return nil, err
+	}
+	engine := detection.NewRuleEngine(cfg.Rules.RulesDir, cfg.Rules.BuiltinEnabled)
+	rulesList := make([]map[string]interface{}, 0, len(engine.Rules))
+	for _, r := range engine.Rules {
 		rulesList = append(rulesList, map[string]interface{}{
 			"id":       r.ID,
 			"name":     r.Name,
 			"severity": r.Severity,
 			"tags":     r.Tags,
 			"enabled":  r.Enabled,
+			"source":   r.Source,
 		})
 	}
-	return map[string]interface{}{
-		"rules": rulesList,
-		"total": len(rulesList),
-	}, nil
+	out := map[string]interface{}{"rules": rulesList, "total": len(rulesList)}
+	if len(engine.LoadErrors) > 0 {
+		errs := make([]string, 0, len(engine.LoadErrors))
+		for _, e := range engine.LoadErrors {
+			errs = append(errs, e.Error())
+		}
+		out["load_errors"] = errs
+	}
+	return out, nil
 }
 
 func writeResult(writer io.Writer, id interface{}, result interface{}) {

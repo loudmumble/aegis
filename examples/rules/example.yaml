@@ -1,0 +1,23 @@
+# Custom detection rules. A file may hold one rule or a list of rules.
+# All conditions in a rule must hold. Rules with unknown conditions are rejected.
+# `enabled` defaults to true.
+
+- id: CUSTOM-001
+  name: Agent streaming to a web port
+  description: Agent-classified flow with token-rate timing and at least 100 packets.
+  severity: medium
+  tags: [custom, llm]
+  conditions:
+    classification: agent
+    min_confidence: 0.7
+    mean_iat_range: [15, 80]
+    min_packets: 100
+
+- id: CUSTOM-002
+  name: Fast C2 profile match
+  description: Timing matches a configured C2 beacon profile.
+  severity: high
+  tags: [custom, c2]
+  conditions:
+    has_c2_match: true
+    cv_max: 0.25
