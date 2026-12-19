@@ -32,12 +32,19 @@ For JA4 in `ssl.log` add the FoxIO package: `zkg install zeek/foxio/ja4`.
 redef Aegis::ports += { 9443/tcp };   # more ports
 redef Aegis::all_tcp = T;             # every TCP connection (more volume)
 redef Aegis::max_pkts = 500;          # fewer packets per connection
+redef Aegis::chunk = 200;             # packets per log row (default 200)
 ```
+
+Long series are split over several rows with the same `uid` so the `pkts`
+field stays under Zeek's 4096-byte string field limit
+(`Log::default_max_field_string_bytes`); Aegis merges the rows. Without the
+split, Zeek truncates the field and logs `log_string_field_truncated` in
+`weird.log`.
 
 ## Cost
 
-Each recorded connection adds one line whose size grows with its packet
-count (about 8 bytes per packet). The package handles `tcp_packet`, which
+Each recorded connection adds one line per 200 packets, about 8 to 15 bytes
+per packet. The package handles `tcp_packet`, which
 Zeek raises for every TCP packet; keep the port set small on busy links.
 Volume and CPU on a production link have not been measured yet.
 
@@ -45,7 +52,8 @@ Volume and CPU on a production link have not been measured yet.
 
 Zeek 9.0.2 (`zeek/zeek` Docker image) with the package loaded, alone and
 together with the `local` policy, on the synthetic Aegis dataset captures.
-With it, Aegis scored the same on Zeek's logs as on the raw captures (all
-labeled detections found, no false alerts on 48 scenarios); without it the
-SSH-agent and in-connection-callback classes are missed. Repository tests
+On the 192-scenario test split, Aegis scored the same on Zeek's logs as on
+the raw captures: every labeled detection found, 3 false alerts (scripted SSH
+from CI runners) over 174 benign host-days. Without the package the SSH-agent
+and in-connection-callback classes are missed. See [benchmark.md](benchmark.md). Repository tests
 include real Zeek output with the package (`internal/ingest/testdata/real`).

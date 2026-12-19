@@ -12,7 +12,8 @@ RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 COPY main.go ./
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/aegis . && /out/aegis version
+ARG VERSION=dev
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -buildid= -X github.com/loudmumble/aegis/internal/version.Version=${VERSION#v}" -o /out/aegis . && /out/aegis version
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/aegis /usr/local/bin/aegis

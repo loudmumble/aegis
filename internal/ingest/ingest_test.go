@@ -512,3 +512,59 @@ func TestPcapRejectsGarbage(t *testing.T) {
 		t.Error("garbage pcap should fail")
 	}
 }
+
+// TestPktSeriesChunks: long series are written over several rows (as the
+// Zeek package does, to stay under Zeek's string field limit) and merged
+// back in order; a token cut off by a field limit is dropped, not fatal.
+func TestPktSeriesChunks(t *testing.T) {
+	var pk []events.Pkt
+	for i := 0; i < 2*SeriesChunk+50; i++ {
+		d := int8(1)
+		if i%3 == 0 {
+			d = -1
+		}
+		pk = append(pk, events.Pkt{T: 1000 + float64(i)*0.25, Dir: d, Len: 40 + i})
+	}
+	set := &events.Set{Conns: []events.Conn{{TS: 1000, UID: "Cx", OrigH: "10.0.0.1", OrigP: 5000, RespH: "10.0.0.2", RespP: 22, Proto: "tcp", Pkts: pk}}}
+	var buf bytes.Buffer
+	if err := WriteZeek(&buf, ZeekPkts, set); err != nil {
+		t.Fatal(err)
+	}
+	rows := 0
+	for _, l := range strings.Split(buf.String(), "\n") {
+		if l != "" && !strings.HasPrefix(l, "#") {
+			rows++
+		}
+	}
+	if rows != 3 {
+		t.Fatalf("%d rows, want 3", rows)
+	}
+	got, _, err := ReadZeek(&buf, ZeekPkts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Shuffle the row order: merging must not depend on it.
+	got.Series[0], got.Series[2] = got.Series[2], got.Series[0]
+	got.Conns = []events.Conn{{UID: "Cx"}}
+	if n := got.AttachSeries(); n != 1 {
+		t.Fatalf("attached %d", n)
+	}
+	m := got.Conns[0].Pkts
+	if len(m) != len(pk) {
+		t.Fatalf("merged %d packets, want %d", len(m), len(pk))
+	}
+	for i := range m {
+		if m[i].Len != pk[i].Len || m[i].Dir != pk[i].Dir || math.Abs(m[i].T-pk[i].T) > 0.001 {
+			t.Fatalf("packet %d: %+v, want %+v", i, m[i], pk[i])
+		}
+	}
+	if s, ok := parsePktSeries(0, "0.0+40 1.5-100 3."); !ok || len(s) != 2 {
+		t.Errorf("truncated last token: %v %v", s, ok)
+	}
+	if _, ok := parsePktSeries(0, "0.0+40 bad 3.0+1"); ok {
+		t.Error("bad token in the middle accepted")
+	}
+	if _, ok := parsePktSeries(0, "bad"); ok {
+		t.Error("single bad token accepted")
+	}
+}

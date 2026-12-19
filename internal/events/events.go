@@ -254,9 +254,11 @@ func (s *Set) AttachSeries() int {
 	if len(s.Series) == 0 {
 		return 0
 	}
-	byUID := make(map[string]int, len(s.Series))
-	for i, p := range s.Series {
-		byUID[p.UID] = i
+	// A long series is split over several rows with the same uid; merge
+	// them in time order.
+	byUID := make(map[string][]Pkt, len(s.Series))
+	for _, p := range s.Series {
+		byUID[p.UID] = append(byUID[p.UID], p.Pkts...)
 	}
 	n := 0
 	for i := range s.Conns {
@@ -264,8 +266,12 @@ func (s *Set) AttachSeries() int {
 		if len(c.Pkts) > 0 || c.UID == "" {
 			continue
 		}
-		if j, ok := byUID[c.UID]; ok {
-			c.Pkts = s.Series[j].Pkts
+		if pk, ok := byUID[c.UID]; ok {
+			sort.SliceStable(pk, func(a, b int) bool { return pk[a].T < pk[b].T })
+			if len(pk) > MaxPktsPerConn {
+				pk = pk[:MaxPktsPerConn]
+			}
+			c.Pkts = pk
 			n++
 		}
 	}

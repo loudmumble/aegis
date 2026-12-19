@@ -1,0 +1,15 @@
+{
+  "engine": "aegis",
+  "mode": "zeek",
+  "split": "test",
+  "metrics": {
+    "agent_intrusion_recall": 1,
+    "beacon_recall": 1,
+    "benign_false_alerts_per_host_week": 0.1207,
+    "correlation_recall": 1,
+    "human_as_agent_rate": 0,
+    "llm_egress_precision_known_providers": 1,
+    "llm_egress_recall": 1,
+    "scanner_as_agent_rate": 0
+  }
+}

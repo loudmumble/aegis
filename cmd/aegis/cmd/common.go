@@ -128,7 +128,11 @@ func routeAlerts(w io.Writer, cfg config.AegisConfig, res *pipeline.Result) {
 }
 
 func printJSON(w io.Writer, v interface{}) {
-	data, _ := json.MarshalIndent(v, "", "  ")
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		// Never print nothing: say why the summary could not be encoded.
+		data, _ = json.Marshal(map[string]string{"error": "encoding JSON summary: " + err.Error()})
+	}
 	fmt.Fprintln(w, string(data))
 }
 

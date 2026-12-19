@@ -35,6 +35,7 @@ while IFS= read -r pcap; do
   dir=$(dirname "$pcap")
   out="$dir/$outname"
   mkdir -p "$out"
+  rm -f "$out"/*.log  # logs from an earlier run must not linger
   if [[ "${ZEEK:-}" != "" ]]; then
     local_scripts=()
     [[ "${STOCK:-}" == "1" ]] || local_scripts=("$pkg/scripts")

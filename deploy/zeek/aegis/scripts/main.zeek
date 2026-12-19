@@ -8,6 +8,9 @@
 ##!
 ##! Column "pkts": space-separated tokens "<ms since ts><+|-><bytes>", where
 ##! "+" marks originator packets, e.g. "0.0+517 12.4-1448 13.0-1448".
+##! Long series are split over several rows with the same ts and uid (at most
+##! chunk packets per row) to stay under Zeek's 4096-byte string field limit;
+##! Aegis merges the rows.
 
 module Aegis;
 
@@ -22,6 +25,10 @@ export {
 
 	## Maximum payload packets recorded per connection.
 	option max_pkts = 2000;
+
+	## Packets per log row (keeps the pkts field under
+	## Log::default_max_field_string_bytes).
+	option chunk = 200;
 
 	type Info: record {
 		ts:   time    &log;
@@ -64,5 +71,14 @@ event connection_state_remove(c: connection)
 	{
 	if ( ! c?$aegis_pkts || |c$aegis_pkts| == 0 )
 		return;
-	Log::write(Aegis::PKTS_LOG, [$ts=c$aegis_start, $uid=c$uid, $id=c$id, $pkts=join_string_vec(c$aegis_pkts, " ")]);
+	local part: vector of string = vector();
+	for ( i in c$aegis_pkts )
+		{
+		part += c$aegis_pkts[i];
+		if ( |part| >= chunk || i == |c$aegis_pkts| - 1 )
+			{
+			Log::write(Aegis::PKTS_LOG, [$ts=c$aegis_start, $uid=c$uid, $id=c$id, $pkts=join_string_vec(part, " ")]);
+			part = vector();
+			}
+		}
 	}

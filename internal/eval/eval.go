@@ -4,6 +4,7 @@
 package eval
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"runtime"
@@ -485,4 +486,52 @@ func (m *Metrics) Table() string {
 		fmt.Fprintf(&b, "\n%d scenarios failed to load; see --json output\n", m.Errors)
 	}
 	return b.String()
+}
+
+// nanNil maps NaN ("not applicable", e.g. recall with nothing expected) to
+// JSON null; encoding/json rejects NaN.
+func nanNil(v float64) *float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil
+	}
+	return &v
+}
+
+// MarshalJSON writes not-applicable rates as null.
+func (d DetectorMetrics) MarshalJSON() ([]byte, error) {
+	type alias DetectorMetrics
+	return json.Marshal(struct {
+		alias
+		Recall    *float64 `json:"recall"`
+		Precision *float64 `json:"precision"`
+	}{alias(d), nanNil(d.Recall), nanNil(d.Precision)})
+}
+
+// MarshalJSON writes not-applicable rates as null.
+func (c ClassMetrics) MarshalJSON() ([]byte, error) {
+	type alias ClassMetrics
+	return json.Marshal(struct {
+		alias
+		Recall *float64 `json:"recall"`
+	}{alias(c), nanNil(c.Recall)})
+}
+
+// MarshalJSON writes not-applicable rates as null.
+func (m Metrics) MarshalJSON() ([]byte, error) {
+	type alias Metrics
+	return json.Marshal(struct {
+		alias
+		AgentRecall                  *float64 `json:"agent_intrusion_recall"`
+		BeaconRecall                 *float64 `json:"beacon_recall"`
+		EgressRecall                 *float64 `json:"llm_egress_recall"`
+		CorrelationRecall            *float64 `json:"correlation_recall"`
+		EgressPrecisionKnown         *float64 `json:"llm_egress_precision_known_providers"`
+		BenignFalseAlertsPerHostWeek *float64 `json:"benign_false_alerts_per_host_week"`
+		ScannerAsAgentRate           *float64 `json:"scanner_as_agent_rate"`
+		HumanAsAgentRate             *float64 `json:"human_as_agent_rate"`
+		Brier                        *float64 `json:"calibration_brier"`
+		ECE                          *float64 `json:"calibration_ece"`
+	}{alias(m), nanNil(m.AgentRecall), nanNil(m.BeaconRecall), nanNil(m.EgressRecall), nanNil(m.CorrelationRecall),
+		nanNil(m.EgressPrecisionKnown), nanNil(m.BenignFalseAlertsPerHostWeek), nanNil(m.ScannerAsAgentRate),
+		nanNil(m.HumanAsAgentRate), nanNil(m.Brier), nanNil(m.ECE)})
 }

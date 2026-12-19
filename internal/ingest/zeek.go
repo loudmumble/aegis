@@ -30,6 +30,11 @@ const (
 // MaxSeriesPkts caps the packets per connection in aegis_pkts.log.
 const MaxSeriesPkts = 2000
 
+// SeriesChunk is the most packets written on one aegis_pkts.log row. Long
+// series are split over several rows with the same ts and uid (Zeek truncates
+// string fields over 4096 bytes by default); readers merge them.
+const SeriesChunk = 200
+
 // zeekFields are the columns Aegis writes for each log kind. Readers accept
 // any column order and ignore columns they don't use.
 var zeekFields = map[string][]string{
@@ -356,14 +361,19 @@ func parsePktSeries(ts float64, v string) ([]events.Pkt, bool) {
 		return nil, false
 	}
 	out := make([]events.Pkt, 0, len(fields))
-	for _, tok := range fields {
+	for k, tok := range fields {
 		i := strings.IndexAny(tok, "+-")
-		if i <= 0 {
-			return nil, false
+		var ms float64
+		var n int
+		var err1, err2 error
+		if i > 0 {
+			ms, err1 = strconv.ParseFloat(tok[:i], 64)
+			n, err2 = strconv.Atoi(tok[i+1:])
 		}
-		ms, err1 := strconv.ParseFloat(tok[:i], 64)
-		n, err2 := strconv.Atoi(tok[i+1:])
-		if err1 != nil || err2 != nil || ms < 0 || n < 0 {
+		if i <= 0 || err1 != nil || err2 != nil || ms < 0 || n < 0 {
+			if k == len(fields)-1 && k > 0 {
+				break // a field cut off by a log writer's size limit
+			}
 			return nil, false
 		}
 		dir := int8(1)
@@ -394,6 +404,20 @@ func formatPktSeries(ts float64, pkts []events.Pkt) string {
 		b.WriteString(strconv.Itoa(p.Len))
 	}
 	return b.String()
+}
+
+// seriesChunks splits up to MaxSeriesPkts packets into rows of SeriesChunk.
+func seriesChunks(pkts []events.Pkt) [][]events.Pkt {
+	if len(pkts) > MaxSeriesPkts {
+		pkts = pkts[:MaxSeriesPkts]
+	}
+	var out [][]events.Pkt
+	for len(pkts) > 0 {
+		n := min(SeriesChunk, len(pkts))
+		out = append(out, pkts[:n])
+		pkts = pkts[n:]
+	}
+	return out
 }
 
 // SeriesPorts are the responder ports whose packet timing the Aegis Zeek
@@ -474,11 +498,13 @@ func WriteZeek(w io.Writer, kind string, set *events.Set) error {
 				continue
 			}
 			start := c.Pkts[0].T
-			row(f(start), c.UID, c.OrigH, i(int64(c.OrigP)), c.RespH, i(int64(c.RespP)), formatPktSeries(start, c.Pkts))
+			for _, ch := range seriesChunks(c.Pkts) {
+				row(f(start), c.UID, c.OrigH, i(int64(c.OrigP)), c.RespH, i(int64(c.RespP)), formatPktSeries(start, ch))
+			}
 		}
 		for _, p := range set.Series {
-			if len(p.Pkts) > 0 {
-				row(f(p.TS), p.UID, "", "", "", "", formatPktSeries(p.TS, p.Pkts))
+			for _, ch := range seriesChunks(p.Pkts) {
+				row(f(p.TS), p.UID, "", "", "", "", formatPktSeries(p.TS, ch))
 			}
 		}
 	}

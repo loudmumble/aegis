@@ -2,11 +2,13 @@
 """Generate deploy/elastic/aegis-kibana.ndjson (Kibana 8.x saved objects).
 
 Run from the repository root: python3 scripts/gen-kibana-objects.py
+(--check exits 1 if the committed file differs from what would be written).
 Import with: Stack Management > Saved Objects > Import, or
   curl -X POST "$KIBANA/api/saved_objects/_import?overwrite=true" \
        -H "kbn-xsrf: true" --form file=@deploy/elastic/aegis-kibana.ndjson
 """
 import json
+import sys
 
 IP = "aegis-alerts"
 VERSION = "8.17.0"
@@ -90,7 +92,14 @@ objects.append({"id": "aegis-overview", "type": "dashboard", "attributes": {
     "timeRestore": False, "kibanaSavedObjectMeta": {"searchSourceJSON": json.dumps({"query": {"query": "", "language": "kuery"}, "filter": []})}},
     "references": refs})
 
-with open("deploy/elastic/aegis-kibana.ndjson", "w") as f:
-    for o in objects:
-        f.write(json.dumps(o, separators=(",", ":")) + "\n")
-print(f"wrote {len(objects)} saved objects")
+OUT = "deploy/elastic/aegis-kibana.ndjson"
+text = "".join(json.dumps(o, separators=(",", ":")) + "\n" for o in objects)
+if "--check" in sys.argv[1:]:
+    with open(OUT) as f:
+        if f.read() != text:
+            sys.exit(f"{OUT} is out of date: run python3 scripts/gen-kibana-objects.py")
+    print(f"{OUT} is up to date")
+else:
+    with open(OUT, "w") as f:
+        f.write(text)
+    print(f"wrote {len(objects)} saved objects")

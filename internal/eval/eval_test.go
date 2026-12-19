@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
@@ -201,5 +202,33 @@ func TestCalibrate(t *testing.T) {
 		if p.A < 0 {
 			t.Errorf("%s: negative slope", k)
 		}
+	}
+}
+
+// TestMetricsJSON: not-applicable rates (NaN) must encode as null, not
+// make the whole JSON summary fail.
+func TestMetricsJSON(t *testing.T) {
+	ds := testDataset(t)
+	m, err := Run(ds, Options{Split: "test", Detect: config.DefaultDetectConfig()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back map[string]interface{}
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatal(err)
+	}
+	cls := back["classes"].(map[string]interface{})["benign_voip"].(map[string]interface{})
+	if v, ok := cls["recall"]; !ok || v != nil {
+		t.Errorf("benign class recall = %v, want null", v)
+	}
+	if back["agent_intrusion_recall"].(float64) < 0.9 {
+		t.Errorf("agent recall lost in JSON: %v", back["agent_intrusion_recall"])
+	}
+	if _, ok := back["detectors"].(map[string]interface{})["beacon"].(map[string]interface{})["precision"]; !ok {
+		t.Error("detector precision missing")
 	}
 }
