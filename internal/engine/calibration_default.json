@@ -1,0 +1,31 @@
+{
+  "version": "1",
+  "source": "aegis calibrate on aegis-synthetic split train (pcap input)",
+  "params": {
+    "beacon": {
+      "a": 0,
+      "b": 2.944,
+      "n": 18
+    },
+    "llm_egress/chat_ui": {
+      "a": 0,
+      "b": -2.303,
+      "n": 9
+    },
+    "llm_egress/llm_stream_unknown_endpoint": {
+      "a": 0,
+      "b": 2.773,
+      "n": 15
+    },
+    "llm_egress/unapproved_api": {
+      "a": 0,
+      "b": 2.565,
+      "n": 12
+    },
+    "operator_behavior": {
+      "a": 0,
+      "b": 2.12,
+      "n": 26
+    }
+  }
+}

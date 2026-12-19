@@ -57,7 +57,7 @@ func TestRunLLMPhase(t *testing.T) {
 	if fake.calls != 1 || res.LLMStatus != LLMCompleted || res.Verdict == nil || len(res.Verdict.IntentChains) != 1 {
 		t.Fatalf("LLM phase not applied: calls=%d status=%s", fake.calls, res.LLMStatus)
 	}
-	if fake.model != cfg.Ollama.Model || !strings.Contains(fake.prompt, "Suspicious Flow #1") {
+	if fake.model != cfg.Ollama.Model || !strings.Contains(fake.prompt, "--- Finding 1:") {
 		t.Error("prompt/model not passed correctly")
 	}
 	if len(res.Alerts) != 1 || res.Alerts[0].ThreatVerdict == nil || res.Alerts[0].Source != "test" {
@@ -122,8 +122,33 @@ func TestRuleLoadErrorsSurface(t *testing.T) {
 	cfg := testConfig(t)
 	os.MkdirAll(cfg.Rules.RulesDir, 0o755)
 	os.WriteFile(filepath.Join(cfg.Rules.RulesDir, "x.yaml"), []byte("id: X\nseverity: high\nconditions: {bogus: 1}\n"), 0o644)
+	cfg.Detect.ResearchMode = true
 	res, _ := Run(flows(t, "agent"), cfg, Options{SkipLLM: true})
 	if len(res.RuleLoadErrors) != 1 {
 		t.Errorf("expected one rule load error, got %v", res.RuleLoadErrors)
+	}
+}
+
+func TestRulesOnlyRunInResearchMode(t *testing.T) {
+	cfg := testConfig(t)
+	res, _ := Run(flows(t, "agent"), cfg, Options{SkipLLM: true})
+	for _, f := range res.Findings {
+		if strings.HasPrefix(f.RuleID, "AEGIS-00") {
+			t.Errorf("legacy rule %s fired outside research mode", f.RuleID)
+		}
+	}
+	if res.ResearchMode {
+		t.Error("research mode must be off by default")
+	}
+	cfg.Detect.ResearchMode = true
+	res, _ = Run(flows(t, "agent"), cfg, Options{SkipLLM: true})
+	found := false
+	for _, f := range res.Findings {
+		if strings.HasPrefix(f.RuleID, "AEGIS-00") {
+			found = true
+		}
+	}
+	if !found || !res.ResearchMode {
+		t.Error("research mode should add legacy rule findings")
 	}
 }

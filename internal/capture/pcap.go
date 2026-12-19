@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"os"
@@ -36,7 +37,20 @@ type DecodedPacket struct {
 	Size       int    // IP packet length on the wire (from the IP header)
 	Flags      string // TCP flags, "|"-joined
 	PayloadLen int    // L4 payload length (from IP length minus headers)
+	// Payload holds the captured L4 payload bytes, which may be shorter than
+	// PayloadLen when the capture was truncated (snaplen). It is capped at
+	// MaxKeptPayload bytes and is only used for protocol metadata (TLS
+	// ClientHello, DNS answers, HTTP request lines); payloads are never
+	// stored or exported.
+	Payload []byte
+	// Seq and Ack are TCP sequence and acknowledgment numbers. They are only
+	// used when writing synthetic frames (WritePcapFile fills them in so
+	// that TCP reassemblers such as Zeek's see a consistent stream).
+	Seq, Ack uint32
 }
+
+// MaxKeptPayload caps how many payload bytes Decode keeps per packet.
+const MaxKeptPayload = 4096
 
 // RawRecord is one captured frame as stored in a capture file.
 type RawRecord struct {
@@ -273,7 +287,11 @@ func parseTSResol(opts []byte, order binary.ByteOrder, def float64) float64 {
 			}
 			return d
 		}
-		opts = opts[4+((l+3)&^3):]
+		next := 4 + ((l + 3) &^ 3)
+		if next > len(opts) {
+			break
+		}
+		opts = opts[next:]
 	}
 	return def
 }
@@ -385,6 +403,9 @@ func Decode(rec RawRecord) (DecodedPacket, error) {
 		dataOff := int(l4[12]>>4) * 4
 		p.Flags = tcpFlagString(l4[13])
 		p.PayloadLen = l4Len - dataOff
+		if dataOff >= 20 && dataOff <= len(l4) {
+			p.Payload = keepPayload(l4[dataOff:], p.PayloadLen)
+		}
 	case 17: // UDP
 		if len(l4) < 8 {
 			return p, ErrNotDecodable
@@ -393,6 +414,7 @@ func Decode(rec RawRecord) (DecodedPacket, error) {
 		p.SrcPort = int(binary.BigEndian.Uint16(l4[0:2]))
 		p.DstPort = int(binary.BigEndian.Uint16(l4[2:4]))
 		p.PayloadLen = l4Len - 8
+		p.Payload = keepPayload(l4[8:], p.PayloadLen)
 	default:
 		return p, ErrNotDecodable
 	}
@@ -400,6 +422,21 @@ func Decode(rec RawRecord) (DecodedPacket, error) {
 		p.PayloadLen = 0
 	}
 	return p, nil
+}
+
+// keepPayload copies at most min(len(b), declared, MaxKeptPayload) bytes.
+func keepPayload(b []byte, declared int) []byte {
+	n := len(b)
+	if declared < n {
+		n = declared
+	}
+	if n > MaxKeptPayload {
+		n = MaxKeptPayload
+	}
+	if n <= 0 {
+		return nil
+	}
+	return append([]byte(nil), b[:n]...)
 }
 
 func ipVersionEthType(data []byte) uint16 {
@@ -551,8 +588,9 @@ func (pw *PcapWriter) WriteRecord(rec RawRecord) error {
 }
 
 // BuildEthernetFrame builds an Ethernet/IPv4/TCP (or UDP) frame for a decoded
-// packet description. Payload bytes are zero-filled; the IP total length
-// reflects the full payload length.
+// packet description. Payload bytes come from p.Payload when set and are
+// zero-filled otherwise; the IP total length reflects p.PayloadLen (or
+// len(p.Payload) when that is larger).
 func BuildEthernetFrame(p DecodedPacket) ([]byte, error) {
 	src := net.ParseIP(p.SrcIP).To4()
 	dst := net.ParseIP(p.DstIP).To4()
@@ -565,7 +603,13 @@ func BuildEthernetFrame(p DecodedPacket) ([]byte, error) {
 		l4HdrLen = 8
 		ipProto = 17
 	}
+	if len(p.Payload) > p.PayloadLen {
+		p.PayloadLen = len(p.Payload)
+	}
 	total := 20 + l4HdrLen + p.PayloadLen
+	if total > 65535 {
+		return nil, fmt.Errorf("packet too large for IPv4: %d bytes", total)
+	}
 	frame := make([]byte, 14+total)
 	// Ethernet: locally administered MACs.
 	copy(frame[0:6], []byte{0x02, 0, 0, 0, 0, 0x02})
@@ -583,12 +627,15 @@ func BuildEthernetFrame(p DecodedPacket) ([]byte, error) {
 	binary.BigEndian.PutUint16(l4[0:2], uint16(p.SrcPort))
 	binary.BigEndian.PutUint16(l4[2:4], uint16(p.DstPort))
 	if ipProto == 6 {
+		binary.BigEndian.PutUint32(l4[4:8], p.Seq)
+		binary.BigEndian.PutUint32(l4[8:12], p.Ack)
 		l4[12] = 5 << 4
 		l4[13] = tcpFlagByte(p.Flags)
 		binary.BigEndian.PutUint16(l4[14:16], 65535)
 	} else {
 		binary.BigEndian.PutUint16(l4[4:6], uint16(8+p.PayloadLen))
 	}
+	copy(l4[l4HdrLen:], p.Payload)
 	return frame, nil
 }
 
@@ -605,6 +652,51 @@ func ipChecksum(h []byte) uint16 {
 
 // WritePcapFile writes decoded packets to a pcap file as Ethernet frames.
 func WritePcapFile(path string, pkts []DecodedPacket) error {
+	return writePcap(path, pkts, false)
+}
+
+// WritePcapFileTruncated writes packets like WritePcapFile, but stores only
+// the headers and any explicit Payload bytes of each frame (as a capture
+// with a small snaplen would). The IP length still records the full
+// payload, so timing and size analysis are unaffected.
+func WritePcapFileTruncated(path string, pkts []DecodedPacket) error {
+	return writePcap(path, pkts, true)
+}
+
+// seqTracker assigns TCP sequence and acknowledgment numbers to synthetic
+// packets: each direction of a connection starts at a deterministic initial
+// sequence number, advances by the payload length, and SYN and FIN each
+// consume one number.
+type seqTracker struct{ nextSeq map[string]uint32 }
+
+func newSeqTracker() *seqTracker { return &seqTracker{nextSeq: map[string]uint32{}} }
+
+func (t *seqTracker) assign(p DecodedPacket) (seq, ack uint32) {
+	key := fmt.Sprintf("%s:%d>%s:%d", p.SrcIP, p.SrcPort, p.DstIP, p.DstPort)
+	rev := fmt.Sprintf("%s:%d>%s:%d", p.DstIP, p.DstPort, p.SrcIP, p.SrcPort)
+	syn := strings.Contains(p.Flags, "SYN")
+	cur, ok := t.nextSeq[key]
+	if !ok || syn {
+		h := fnv.New32a()
+		h.Write([]byte(key))
+		cur = h.Sum32() &^ 0xff
+	}
+	seq = cur
+	cur += uint32(p.PayloadLen)
+	if syn {
+		cur++
+	}
+	if strings.Contains(p.Flags, "FIN") {
+		cur++
+	}
+	t.nextSeq[key] = cur
+	if strings.Contains(p.Flags, "ACK") {
+		ack = t.nextSeq[rev]
+	}
+	return seq, ack
+}
+
+func writePcap(path string, pkts []DecodedPacket, truncate bool) error {
 	f, err := os.Create(path)
 	if err != nil {
 		return err
@@ -615,13 +707,27 @@ func WritePcapFile(path string, pkts []DecodedPacket) error {
 		f.Close()
 		return err
 	}
+	seq := newSeqTracker()
 	for _, p := range pkts {
+		if p.Protocol == "tcp" && p.Seq == 0 && p.Ack == 0 {
+			p.Seq, p.Ack = seq.assign(p)
+		}
 		frame, err := BuildEthernetFrame(p)
 		if err != nil {
 			f.Close()
 			return err
 		}
-		if err := pw.WriteRecord(RawRecord{Timestamp: p.Timestamp, Data: frame, OrigLen: len(frame)}); err != nil {
+		orig := len(frame)
+		if truncate {
+			hdr := 14 + 20 + 20
+			if p.Protocol == "udp" {
+				hdr = 14 + 20 + 8
+			}
+			if keep := hdr + len(p.Payload); keep < len(frame) {
+				frame = frame[:keep]
+			}
+		}
+		if err := pw.WriteRecord(RawRecord{Timestamp: p.Timestamp, Data: frame, OrigLen: orig}); err != nil {
 			f.Close()
 			return err
 		}

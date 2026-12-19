@@ -10,46 +10,87 @@ import (
 
 	"github.com/loudmumble/aegis/internal/alerting"
 	"github.com/loudmumble/aegis/internal/config"
+	"github.com/loudmumble/aegis/internal/engine"
 	"github.com/loudmumble/aegis/internal/pipeline"
 )
 
 // printResult writes the human-readable analysis summary.
 func printResult(w io.Writer, res *pipeline.Result, verbose bool) {
 	fmt.Fprintf(w, "Source: %s\n", res.Source)
-	fmt.Fprintf(w, "Flows: %d extracted, %d with enough data packets to analyze; Packets: %d\n",
-		res.FlowsExtracted, res.FlowsAnalyzed, res.TotalPackets)
+	fmt.Fprintf(w, "Connections: %d", res.FlowsExtracted)
+	if res.Report != nil && len(res.Report.Tags) > 0 {
+		var tags []string
+		for _, t := range []string{"media", "bulk", "keepalive"} {
+			if n := res.Report.Tags[t]; n > 0 {
+				tags = append(tags, fmt.Sprintf("%d %s", n, t))
+			}
+		}
+		fmt.Fprintf(w, " (tagged and excluded from timing analysis: %s)", strings.Join(tags, ", "))
+	}
+	fmt.Fprintln(w)
+	if res.Report != nil && len(res.Report.Suppressed) > 0 {
+		keys := make([]string, 0, len(res.Report.Suppressed))
+		for k := range res.Report.Suppressed {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var parts []string
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s %d", k, res.Report.Suppressed[k]))
+		}
+		fmt.Fprintf(w, "Suppressed: %s\n", strings.Join(parts, ", "))
+	}
 
-	fmt.Fprintf(w, "\nCadence Classification:\n")
-	if len(res.Classification) == 0 {
-		fmt.Fprintln(w, "  (no flows analyzed)")
+	alerts, infos := 0, 0
+	for _, f := range res.Findings {
+		if engine.IsAlert(f.Severity) {
+			alerts++
+		} else {
+			infos++
+		}
 	}
-	classes := make([]string, 0, len(res.Classification))
-	for c := range res.Classification {
-		classes = append(classes, c)
-	}
-	sort.Strings(classes)
-	for _, c := range classes {
-		fmt.Fprintf(w, "  %-10s %d\n", c, res.Classification[c])
-	}
-	fmt.Fprintf(w, "Suspicious flows: %d\n", len(res.Suspicious))
-
-	if verbose {
-		for _, r := range res.Cadence {
-			fmt.Fprintf(w, "\n  %s\n    %s (%.0f%%), mean IAT %.1fms, CV %.3f, regularity %.3f, periodicity %.3f\n",
-				r.FlowKeyStr, r.Classification, r.Confidence*100, r.MeanIATMs, r.CV, r.RegularityScore, r.AutocorrelationPeak)
-			for _, ev := range r.Evidence {
-				fmt.Fprintf(w, "    - %s\n", ev)
+	if len(res.Findings) == 0 {
+		fmt.Fprintln(w, "\nNo findings.")
+	} else {
+		fmt.Fprintf(w, "\nFindings: %d alerts, %d informational\n", alerts, infos)
+		for _, f := range res.Findings {
+			dst := f.PeerName
+			if dst == "" {
+				dst = f.Peer
+			}
+			arrow := f.Host
+			if dst != "" {
+				arrow += " → " + dst
+			}
+			fmt.Fprintf(w, "  [%s] %s %s — %s (confidence %.2f)\n", f.Severity, f.RuleID, f.Title, arrow, f.Confidence)
+			if verbose || f.Detector == engine.DetCorrelation {
+				fmt.Fprintf(w, "      %s\n", f.Summary)
+			}
+			if verbose {
+				for _, ev := range f.Evidence {
+					fmt.Fprintf(w, "      - %s\n", ev)
+				}
+				if f.Triage.Why != "" {
+					fmt.Fprintf(w, "      Why: %s\n", f.Triage.Why)
+					for _, s := range f.Triage.NextSteps {
+						fmt.Fprintf(w, "      Next: %s\n", s)
+					}
+					fmt.Fprintf(w, "      Suppress: %s\n", f.Triage.Suppress)
+				}
 			}
 		}
 	}
 
-	if len(res.RuleMatches) > 0 {
-		fmt.Fprintf(w, "\nRule Matches (%d):\n", len(res.RuleMatches))
-		for _, m := range res.RuleMatches {
-			fmt.Fprintf(w, "  [%s] %s %s — %s\n", m.Severity, m.Rule.ID, m.Rule.Name, m.FlowKey)
+	if res.ResearchMode {
+		fmt.Fprintf(w, "\nResearch mode (legacy token-cadence rules): %d flows analyzed, %d rule matches\n", res.FlowsAnalyzed, len(res.RuleMatches))
+		classes := make([]string, 0, len(res.Classification))
+		for c := range res.Classification {
+			classes = append(classes, c)
 		}
-	} else {
-		fmt.Fprintln(w, "\nNo rules triggered.")
+		sort.Strings(classes)
+		for _, c := range classes {
+			fmt.Fprintf(w, "  %-10s %d\n", c, res.Classification[c])
+		}
 	}
 
 	fmt.Fprintf(w, "\n%s\n", res.LLMNotice())
@@ -87,7 +128,11 @@ func routeAlerts(w io.Writer, cfg config.AegisConfig, res *pipeline.Result) {
 }
 
 func printJSON(w io.Writer, v interface{}) {
-	data, _ := json.MarshalIndent(v, "", "  ")
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		// Never print nothing: say why the summary could not be encoded.
+		data, _ = json.Marshal(map[string]string{"error": "encoding JSON summary: " + err.Error()})
+	}
 	fmt.Fprintln(w, string(data))
 }
 

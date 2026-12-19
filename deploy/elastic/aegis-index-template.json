@@ -1,0 +1,42 @@
+{
+  "index_patterns": ["aegis-alerts*"],
+  "priority": 200,
+  "_meta": {"description": "Aegis alerts in ECS form (alerts.output_format: ecs)"},
+  "template": {
+    "settings": {"number_of_shards": 1},
+    "mappings": {
+      "dynamic_templates": [
+        {"strings_as_keyword": {"match_mapping_type": "string", "mapping": {"type": "keyword", "ignore_above": 1024}}}
+      ],
+      "properties": {
+        "@timestamp": {"type": "date"},
+        "message": {"type": "match_only_text"},
+        "ecs": {"properties": {"version": {"type": "keyword"}}},
+        "event": {"properties": {
+          "kind": {"type": "keyword"}, "category": {"type": "keyword"}, "type": {"type": "keyword"},
+          "module": {"type": "keyword"}, "dataset": {"type": "keyword"}, "severity": {"type": "long"},
+          "risk_score": {"type": "float"}, "start": {"type": "date"}, "end": {"type": "date"},
+          "id": {"type": "keyword"}, "reason": {"type": "match_only_text"}
+        }},
+        "rule": {"properties": {
+          "id": {"type": "keyword"}, "name": {"type": "keyword"}, "category": {"type": "keyword"},
+          "ruleset": {"type": "keyword"}, "description": {"type": "match_only_text"}
+        }},
+        "observer": {"properties": {"vendor": {"type": "keyword"}, "product": {"type": "keyword"}, "type": {"type": "keyword"}, "version": {"type": "keyword"}}},
+        "source": {"properties": {"ip": {"type": "ip"}, "address": {"type": "keyword"}}},
+        "destination": {"properties": {"ip": {"type": "ip"}, "address": {"type": "keyword"}, "domain": {"type": "keyword"}}},
+        "process": {"properties": {"name": {"type": "keyword"}}},
+        "threat": {"properties": {"framework": {"type": "keyword"}, "technique": {"properties": {"id": {"type": "keyword"}}}}},
+        "labels": {"properties": {"aegis_detector": {"type": "keyword"}, "aegis_class": {"type": "keyword"}}},
+        "tags": {"type": "keyword"},
+        "aegis": {"properties": {
+          "finding_id": {"type": "keyword"}, "detector": {"type": "keyword"}, "class": {"type": "keyword"},
+          "severity": {"type": "keyword"}, "score": {"type": "float"}, "confidence": {"type": "float"},
+          "evidence": {"type": "match_only_text"}, "related": {"type": "keyword"}, "day": {"type": "keyword"},
+          "metrics": {"type": "flattened"},
+          "triage": {"properties": {"why": {"type": "match_only_text"}, "next_steps": {"type": "match_only_text"}, "suppress": {"type": "match_only_text"}}}
+        }}
+      }
+    }
+  }
+}

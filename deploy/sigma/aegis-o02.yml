@@ -1,0 +1,30 @@
+title: 'Aegis: agent-like operator in an SSH session'
+id: 35b954d6-da9f-4f39-8520-590772767ae8
+status: experimental
+description: 'Whole commands sent a few seconds apart with no typing and no rests.'
+references:
+    - https://github.com/loudmumble/aegis
+author: Aegis
+date: 2026-12-19
+tags:
+    - attack.lateral-movement
+    - attack.t1021.004
+    - attack.execution
+    - attack.t1059
+logsource:
+    product: aegis
+    service: findings
+detection:
+    selection:
+        rule.id: 'AEGIS-O02'
+        aegis.class: 'agent'
+    condition: selection
+fields:
+    - source.ip
+    - destination.ip
+    - destination.domain
+    - aegis.confidence
+    - aegis.triage.why
+falsepositives:
+    - 'Slow configuration-management runs'
+level: low

@@ -1,0 +1,27 @@
+title: 'Aegis: self-hosted LLM inference server in use'
+id: 06c485d3-6b4e-49d8-93dd-378c295592d0
+status: experimental
+description: 'A host called an inference API (Ollama, vLLM, OpenAI-compatible) on a self-hosted server.'
+references:
+    - https://github.com/loudmumble/aegis
+author: Aegis
+date: 2026-12-19
+tags:
+    - attack.command-and-control
+logsource:
+    product: aegis
+    service: findings
+detection:
+    selection:
+        rule.id: 'AEGIS-E04'
+        aegis.class: 'self_hosted_inference'
+    condition: selection
+fields:
+    - source.ip
+    - destination.ip
+    - destination.domain
+    - aegis.confidence
+    - aegis.triage.why
+falsepositives:
+    - 'Sanctioned internal inference servers'
+level: low

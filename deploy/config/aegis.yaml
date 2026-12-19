@@ -1,0 +1,28 @@
+# Aegis configuration for a sensor (Docker image, systemd unit, Security
+# Onion). Every key is optional; `aegis config` prints the defaults.
+
+alerts:
+  console_enabled: true
+  json_log_enabled: true
+  # ECS documents, ready for Filebeat/Elastic Agent or Splunk.
+  json_log_path: "/data/alerts.jsonl"
+  output_format: "ecs"
+  webhook_enabled: false
+  webhook_url: ""
+  min_severity: "low"
+
+detect:
+  # Connection history and findings, kept across restarts (beaconing over
+  # days, cross-signal correlation).
+  store_path: "/data/aegis.db"
+  # Your internal address space. Only these hosts are monitored as sources.
+  internal_nets: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"]
+  egress:
+    # Hosts approved to use LLM services (see docs/tuning.md).
+    inventory_file: ""
+    alert_on_chat_ui: false
+  allowlist:
+    file: ""
+  correlation:
+    window_days: 7
+    single_signal_severity: "low"

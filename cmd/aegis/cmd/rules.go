@@ -14,10 +14,17 @@ var rulesConfigPath string
 
 var rulesCmd = &cobra.Command{
 	Use:   "rules",
-	Short: "List all detection rules",
-	Long: `Display all loaded detection rules (built-in plus custom YAML/JSON rules from
-rules.rules_dir) with their ID, severity, tags, enabled status and source.
-Custom rule files that fail validation are reported on stderr.`,
+	Short: "List the research-mode token-cadence rules (off by default)",
+	Long: `Display the legacy token-cadence rules (built-in AEGIS-001..009 plus custom
+YAML/JSON rules from rules.rules_dir) with their ID, severity, tags, enabled
+status and source. Custom rule files that fail validation are reported on
+stderr.
+
+These rules only run in research mode (detect.research_mode or analyze
+--research). They are not validated: on the labeled dataset they find no
+agent intrusions and flag every hand-driven attack as AI (see eval/
+baseline-legacy.json). The default detectors are described in
+'aegis analyze --help'.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.Load(rulesConfigPath)
 		if err != nil {

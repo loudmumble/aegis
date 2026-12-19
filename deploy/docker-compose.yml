@@ -1,0 +1,36 @@
+# Zeek + Aegis on one sensor.
+#
+#   AEGIS_IFACE=eth0 docker compose -f deploy/docker-compose.yml up -d
+#   docker compose -f deploy/docker-compose.yml logs -f aegis
+#
+# Zeek captures on the host interface (host networking, raw capture
+# capabilities) with the Aegis Zeek package loaded, and writes logs to a
+# shared volume; Aegis follows them, keeps history in its own volume and
+# writes ECS alerts to /data/alerts.jsonl.
+#
+# Build the Aegis image first (docker build -t aegis .) or set AEGIS_IMAGE.
+services:
+  zeek:
+    image: ${ZEEK_IMAGE:-zeek/zeek:latest}
+    network_mode: host
+    cap_add: [NET_RAW, NET_ADMIN]
+    working_dir: /logs
+    command: ["zeek", "-i", "${AEGIS_IFACE:-eth0}", "-C", "local", "/aegis-pkg/scripts", "Log::default_rotation_interval=1hr"]
+    volumes:
+      - zeek-logs:/logs
+      - ./zeek/aegis:/aegis-pkg:ro
+    restart: unless-stopped
+
+  aegis:
+    image: ${AEGIS_IMAGE:-aegis:latest}
+    depends_on: [zeek]
+    command: ["watch", "--config", "/etc/aegis/aegis.yaml", "/logs"]
+    volumes:
+      - zeek-logs:/logs:ro
+      - aegis-data:/data
+      # - ./config/inventory.yaml:/etc/aegis/inventory.yaml:ro
+    restart: unless-stopped
+
+volumes:
+  zeek-logs:
+  aegis-data:

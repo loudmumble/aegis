@@ -14,19 +14,19 @@ var rootCmd = &cobra.Command{
 	Version:      version.Version,
 	SilenceUsage: true,
 	Short:        "Aegis — Agentic Intrusion Detection System",
-	Long: `Aegis detects LLM-driven and agentic traffic patterns in network flows
-using packet-timing (cadence) analysis, rule-based detection, and optional
-Ollama LLM reasoning.
+	Long: `Aegis is a network detector for AI-operated intrusions. It reads packet
+captures, Zeek logs, Suricata EVE, web access logs and sshd auth logs, and
+reports:
 
-Features:
-  - pcap/pcapng analysis and live capture (via tcpdump)
-  - Cadence classification: agent / human / mixed (human→agent handoff)
-  - Timing-profile matching against configurable LLM and C2 profiles
-    (built-in profiles are illustrative and uncalibrated)
-  - 9 built-in detection rules plus custom YAML/JSON rules
-  - Synthetic pcap generation for testing (agent, human, mixed, beacon)
-  - Alerts to console, JSONL log and webhook
-  - MCP stdio server and read-only web dashboard`,
+  - hosts using LLM APIs, proxies or inference servers they are not approved for
+  - AI agents driving attacks (machine pacing plus adaptive retries over HTTP,
+    whole commands without typing over SSH), kept apart from scanners and people
+  - beaconing scored per source/destination pair across connections and days
+  - hosts where these signals coincide, with triage text on every alert
+
+Start with 'aegis analyze PATH' on a capture or Zeek log directory, or
+'aegis watch' on a live Zeek log directory. 'aegis eval' and 'aegis bench'
+measure the detectors on a labeled dataset.`,
 }
 
 var versionCmd = &cobra.Command{

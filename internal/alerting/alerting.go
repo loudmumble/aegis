@@ -18,6 +18,8 @@ import (
 
 	"github.com/loudmumble/aegis/internal/config"
 	"github.com/loudmumble/aegis/internal/detection"
+	"github.com/loudmumble/aegis/internal/engine"
+	"github.com/loudmumble/aegis/internal/output"
 )
 
 // SeverityOrder maps severity names to sort order (lower is more severe).
@@ -46,15 +48,87 @@ type Alert struct {
 	AlertID       string                   `json:"alert_id"`
 	Timestamp     string                   `json:"timestamp"`
 	Severity      string                   `json:"severity"`
-	Type          string                   `json:"type"` // cadence classification of the flow
+	Type          string                   `json:"type"` // detector class (or cadence classification in research mode)
 	Title         string                   `json:"title"`
 	Description   string                   `json:"description"`
-	Source        string                   `json:"source,omitempty"` // capture file or interface
+	Source        string                   `json:"source,omitempty"` // capture file, log directory or interface
 	Flow          string                   `json:"flow"`
-	RuleMatches   []map[string]interface{} `json:"rule_matches"`
-	CadenceData   map[string]interface{}   `json:"cadence"`
+	RuleID        string                   `json:"rule_id,omitempty"`
+	Detector      string                   `json:"detector,omitempty"`
+	Host          string                   `json:"host,omitempty"`
+	Peer          string                   `json:"peer,omitempty"`
+	PeerName      string                   `json:"peer_name,omitempty"`
+	Confidence    float64                  `json:"confidence,omitempty"`
+	FindingID     string                   `json:"finding_id,omitempty"`
+	FirstSeen     float64                  `json:"first_seen,omitempty"`
+	LastSeen      float64                  `json:"last_seen,omitempty"`
+	Triage        *engine.Triage           `json:"triage,omitempty"`
+	MITRE         []string                 `json:"mitre,omitempty"`
+	Related       []string                 `json:"related,omitempty"`
+	Process       string                   `json:"process,omitempty"`
+	RuleMatches   []map[string]interface{} `json:"rule_matches,omitempty"`
+	CadenceData   map[string]interface{}   `json:"cadence,omitempty"`
 	ThreatVerdict map[string]interface{}   `json:"threat"`
 	Evidence      []string                 `json:"evidence"`
+	// Finding is the underlying finding (used for ECS/OCSF output).
+	Finding *engine.Finding `json:"-"`
+}
+
+// FromFindings builds one alert per finding at or above min_severity, most
+// severe first. It has no side effects.
+func (p *AlertPipeline) FromFindings(findings []engine.Finding, verdict *detection.ThreatVerdict, source string) []Alert {
+	minSev, ok := SeverityOrder[p.Config.MinSeverity]
+	if !ok {
+		minSev = SeverityOrder["low"]
+	}
+	var threat map[string]interface{}
+	if verdict != nil {
+		threat = verdict.ToDict()
+	}
+	var alerts []Alert
+	for i := range findings {
+		f := findings[i]
+		if severityRank(f.Severity) > minSev {
+			continue
+		}
+		flow := f.Host
+		if dst := firstNonEmpty(f.PeerName, f.Peer); dst != "" {
+			flow = f.Host + " → " + dst
+		}
+		tr := f.Triage
+		alerts = append(alerts, Alert{
+			AlertID: f.ID, Timestamp: time.Now().UTC().Format(time.RFC3339), Severity: f.Severity, Type: f.Class,
+			Title: f.Title, Description: f.Summary, Source: source, Flow: flow, RuleID: f.RuleID, Detector: f.Detector,
+			Host: f.Host, Peer: f.Peer, PeerName: f.PeerName, Confidence: f.Confidence, FindingID: f.ID,
+			FirstSeen: f.FirstSeen, LastSeen: f.LastSeen, Triage: &tr, MITRE: f.MITRE, Related: f.Related, Process: f.Process,
+			ThreatVerdict: threat, Evidence: f.Evidence, Finding: &findings[i],
+		})
+	}
+	sort.SliceStable(alerts, func(i, j int) bool {
+		return severityRank(alerts[i].Severity) < severityRank(alerts[j].Severity)
+	})
+	return alerts
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// payload returns what is written for an alert in the configured format.
+func (p *AlertPipeline) payload(alert Alert) interface{} {
+	if alert.Finding == nil || p.Config.OutputFormat == "" || p.Config.OutputFormat == "native" {
+		return alert
+	}
+	v, err := output.Convert(*alert.Finding, p.Config.OutputFormat)
+	if err != nil {
+		return alert
+	}
+	return v
 }
 
 // AlertPipeline builds alerts and routes them to configured outputs.
@@ -196,7 +270,7 @@ func (p *AlertPipeline) writeJSONLog(alert Alert) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(alert)
+	data, err := json.Marshal(p.payload(alert))
 	if err != nil {
 		f.Close()
 		return err
@@ -209,7 +283,7 @@ func (p *AlertPipeline) writeJSONLog(alert Alert) error {
 }
 
 func (p *AlertPipeline) sendWebhook(alert Alert) error {
-	data, err := json.Marshal(alert)
+	data, err := json.Marshal(p.payload(alert))
 	if err != nil {
 		return err
 	}

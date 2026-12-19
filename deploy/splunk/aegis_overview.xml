@@ -1,0 +1,71 @@
+<dashboard version="1.1" theme="light">
+  <label>Aegis overview</label>
+  <description>Aegis alerts (sourcetype aegis:ecs): correlated leads, LLM egress, operator behavior and beaconing.</description>
+  <fieldset submitButton="false">
+    <input type="time" token="time">
+      <label>Time range</label>
+      <default>
+        <earliest>-7d@d</earliest>
+        <latest>now</latest>
+      </default>
+    </input>
+  </fieldset>
+  <row>
+    <panel>
+      <title>Alerts over time by rule</title>
+      <chart>
+        <search>
+          <query>sourcetype="aegis:ecs" | timechart count by rule.id</query>
+          <earliest>$time.earliest$</earliest>
+          <latest>$time.latest$</latest>
+        </search>
+        <option name="charting.chart">column</option>
+        <option name="charting.chart.stackMode">stacked</option>
+      </chart>
+    </panel>
+    <panel>
+      <title>Hosts with the most alerts</title>
+      <table>
+        <search>
+          <query>sourcetype="aegis:ecs" | stats count as alerts, values(rule.id) as rules, max(aegis.confidence) as max_confidence by source.ip | sort - alerts</query>
+          <earliest>$time.earliest$</earliest>
+          <latest>$time.latest$</latest>
+        </search>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Correlated leads (AEGIS-C01)</title>
+      <table>
+        <search>
+          <query>sourcetype="aegis:ecs" rule.id="AEGIS-C01" | table _time, aegis.severity, source.ip, aegis.class, aegis.confidence, event.reason | sort - _time</query>
+          <earliest>$time.earliest$</earliest>
+          <latest>$time.latest$</latest>
+        </search>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>LLM egress from unapproved hosts</title>
+      <table>
+        <search>
+          <query>sourcetype="aegis:ecs" aegis.detector="llm_egress" | table _time, source.ip, destination.domain, aegis.class, process.name, aegis.confidence | sort - _time</query>
+          <earliest>$time.earliest$</earliest>
+          <latest>$time.latest$</latest>
+        </search>
+      </table>
+    </panel>
+    <panel>
+      <title>All alerts</title>
+      <table>
+        <search>
+          <query>sourcetype="aegis:ecs" | table _time, rule.id, aegis.severity, source.ip, destination.domain, aegis.confidence, rule.name | sort - _time</query>
+          <earliest>$time.earliest$</earliest>
+          <latest>$time.latest$</latest>
+        </search>
+      </table>
+    </panel>
+  </row>
+</dashboard>

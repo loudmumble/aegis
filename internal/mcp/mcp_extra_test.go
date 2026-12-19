@@ -51,11 +51,11 @@ func TestAnalyzePcapPath(t *testing.T) {
 	}
 	var out map[string]interface{}
 	json.Unmarshal([]byte(text), &out)
-	if out["source"] != path || out["cadence_classification"].(map[string]interface{})["mixed"].(float64) != 1 {
+	if out["source"] != path || out["findings_count"] == nil {
 		t.Errorf("unexpected result: %s", text)
 	}
-	if !strings.Contains(text, "AEGIS-003") {
-		t.Error("expected transition rule in result")
+	if !strings.Contains(text, "AEGIS-E03") {
+		t.Error("expected the LLM stream finding in result")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "aegis-data")); err == nil {
 		t.Error("MCP analyze must not write alert logs")

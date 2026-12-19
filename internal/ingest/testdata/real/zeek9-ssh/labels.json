@@ -1,0 +1,26 @@
+{
+  "version": "1",
+  "id": "agent_ssh-001",
+  "class": "agent_ssh",
+  "category": "attack",
+  "description": "AI agent operating an interactive SSH session",
+  "hosts": [
+    "10.20.0.30",
+    "10.30.0.184"
+  ],
+  "host_days": 2,
+  "start": 1795605111,
+  "end": 1795605329.188731,
+  "expect": [
+    {
+      "detector": "operator_behavior",
+      "host": "10.30.0.184",
+      "peer": "10.20.0.30",
+      "class": "agent"
+    }
+  ],
+  "variant": {
+    "commands": "96"
+  },
+  "synthetic": true
+}

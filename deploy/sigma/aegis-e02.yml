@@ -1,0 +1,27 @@
+title: 'Aegis: consumer LLM chat site used from unapproved host'
+id: 37e5d6b0-89ab-4013-b137-e507efb80019
+status: experimental
+description: 'Informational by default; set detect.egress.alert_on_chat_ui to alert.'
+references:
+    - https://github.com/loudmumble/aegis
+author: Aegis
+date: 2026-12-19
+tags:
+    - attack.exfiltration
+logsource:
+    product: aegis
+    service: findings
+detection:
+    selection:
+        rule.id: 'AEGIS-E02'
+        aegis.class: 'chat_ui'
+    condition: selection
+fields:
+    - source.ip
+    - destination.ip
+    - destination.domain
+    - aegis.confidence
+    - aegis.triage.why
+falsepositives:
+    - 'People using chat sites within policy'
+level: informational

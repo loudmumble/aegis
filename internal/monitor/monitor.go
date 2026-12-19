@@ -17,6 +17,8 @@ import (
 	"github.com/loudmumble/aegis/internal/alerting"
 	"github.com/loudmumble/aegis/internal/capture"
 	"github.com/loudmumble/aegis/internal/config"
+	"github.com/loudmumble/aegis/internal/engine"
+	"github.com/loudmumble/aegis/internal/ingest"
 	"github.com/loudmumble/aegis/internal/pipeline"
 )
 
@@ -40,8 +42,10 @@ type Monitor struct {
 	opts    Options
 	out     io.Writer
 	mu      sync.Mutex
+	asm     *ingest.Assembler
 	tracker *capture.FlowTracker
-	alerted map[string]bool // flow|rule pairs already alerted
+	eng     *engine.Engine
+	alerted map[string]bool // finding keys already alerted
 	seg     *segment
 	packets int
 	// Stats
@@ -59,15 +63,44 @@ type segment struct {
 	records  int
 }
 
-// New creates a Monitor.
+// New creates a Monitor. The detection engine (and its store) lives for the
+// whole session, so beaconing is scored across intervals.
 func New(cfg config.AegisConfig, opts Options, out io.Writer) *Monitor {
+	asm := ingest.NewAssembler(cfg.Capture.FlowTimeout)
 	return &Monitor{
 		cfg:     cfg,
 		opts:    opts,
 		out:     out,
-		tracker: capture.NewFlowTracker(cfg.Capture.FlowTimeout),
+		asm:     asm,
+		tracker: asm.Tracker(),
 		alerted: map[string]bool{},
 	}
+}
+
+// Engine returns the monitor's detection engine, creating it on first use.
+func (m *Monitor) engine() (*engine.Engine, error) {
+	if m.eng != nil {
+		return m.eng, nil
+	}
+	st, err := pipeline.OpenStore(m.cfg.Detect.StorePath)
+	if err != nil {
+		return nil, err
+	}
+	e, err := engine.New(m.cfg.Detect, st)
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	m.eng = e
+	return e, nil
+}
+
+// Close releases the engine's store.
+func (m *Monitor) Close() error {
+	if m.eng != nil && m.eng.Store != nil {
+		return m.eng.Store.Close()
+	}
+	return nil
 }
 
 // Add ingests one captured record.
@@ -84,7 +117,7 @@ func (m *Monitor) Add(rec capture.RawRecord) error {
 		return nil // non-TCP/UDP traffic is ignored
 	}
 	m.packets++
-	m.tracker.Track(p)
+	m.asm.Add(p)
 	return nil
 }
 
@@ -119,12 +152,12 @@ func (m *Monitor) closeSegment(keep bool) {
 	if m.seg == nil {
 		return
 	}
-	m.seg.bw.Flush()
+	_ = m.seg.bw.Flush() // a kept segment that failed to flush is still usable up to the error
 	m.seg.f.Close()
 	if keep && m.seg.records > 0 {
 		m.SegmentsKept = append(m.SegmentsKept, m.seg.path)
 	} else {
-		os.Remove(m.seg.path)
+		_ = os.Remove(m.seg.path)
 	}
 	m.seg = nil
 }
@@ -141,39 +174,33 @@ func (m *Monitor) AnalyzeInterval(now float64) (*pipeline.Result, []alerting.Ale
 	completed := m.tracker.DrainCompleted()
 	flows := append(completed, m.tracker.GetActiveFlows()...)
 
-	res, err := pipeline.Run(flows, m.cfg, pipeline.Options{SkipLLM: m.opts.SkipLLM, Source: m.opts.Source, LLM: m.opts.LLM})
+	eng, err := m.engine()
 	if err != nil {
 		return nil, nil, err
 	}
+	set := m.asm.Events(flows, m.opts.Source)
+	res, err := pipeline.RunEvents(set, flows, m.cfg, pipeline.Options{SkipLLM: m.opts.SkipLLM, Source: m.opts.Source, LLM: m.opts.LLM, Engine: eng})
+	if err != nil {
+		return nil, nil, err
+	}
+	m.asm.Forget(completed)
 
-	// Only route alerts with at least one new (flow, rule) pair.
+	// Only route alerts for findings that are new (or more severe) this session.
 	var fresh []alerting.Alert
 	for _, a := range res.Alerts {
-		isNew := false
-		for _, rm := range a.RuleMatches {
-			k := a.Flow + "|" + fmt.Sprint(rm["rule_id"])
-			if !m.alerted[k] {
-				m.alerted[k] = true
-				isNew = true
-			}
+		k := a.FindingID + "|" + a.Severity
+		if a.Finding != nil {
+			k = a.Finding.Key() + "|" + a.Severity
 		}
-		if isNew {
+		if !m.alerted[k] {
+			m.alerted[k] = true
 			fresh = append(fresh, a)
-		}
-	}
-	// Forget dedup state for flows that are gone.
-	for _, f := range completed {
-		label := f.Label()
-		for k := range m.alerted {
-			if len(k) > len(label) && k[:len(label)+1] == label+"|" {
-				delete(m.alerted, k)
-			}
 		}
 	}
 
 	ts := time.Now().Format("15:04:05")
-	fmt.Fprintf(m.out, "[%s] interval %d: %d packets, %d flows analyzed, %d suspicious, %d new alerts\n",
-		ts, m.Intervals, m.packets, res.FlowsAnalyzed, len(res.Suspicious), len(fresh))
+	fmt.Fprintf(m.out, "[%s] interval %d: %d packets, %d connections, %d findings, %d new alerts\n",
+		ts, m.Intervals, m.packets, len(set.Conns), len(res.Findings), len(fresh))
 	if m.opts.Verbose {
 		fmt.Fprintf(m.out, "  %s\n", res.LLMNotice())
 	}
@@ -184,7 +211,7 @@ func (m *Monitor) AnalyzeInterval(now float64) (*pipeline.Result, []alerting.Ale
 	for _, err := range ap.Route(fresh) {
 		fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 	}
-	if len(fresh) > 0 || res.FlowsAnalyzed > 0 {
+	if len(fresh) > 0 || len(set.Conns) > 0 {
 		res.Alerts = fresh
 		if err := pipeline.RecordAnalysis(m.cfg, res); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: recording analysis: %v\n", err)

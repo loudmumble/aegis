@@ -11,24 +11,30 @@ import (
 	"github.com/loudmumble/aegis/internal/capture"
 	"github.com/loudmumble/aegis/internal/config"
 	"github.com/loudmumble/aegis/internal/detection"
+	"github.com/loudmumble/aegis/internal/events"
+	"github.com/loudmumble/aegis/internal/ingest"
 	"github.com/loudmumble/aegis/internal/pipeline"
 	"github.com/loudmumble/aegis/internal/version"
 )
 
 // ServerVersion is the MCP server version.
-const ServerVersion = version.Version
+var ServerVersion = version.Version
 
 // Tool definitions for MCP.
 var tools = []map[string]interface{}{
 	{
 		"name":        "analyze",
-		"description": "Run the Aegis detection pipeline (cadence analysis, rules, optional Ollama threat analysis) on a pcap/pcapng file, or on a synthetic traffic pattern when no file is given. Read-only: does not write alert logs.",
+		"description": "Run the Aegis detectors (LLM egress, agent operator behavior, beaconing, host correlation; optional Ollama threat analysis) on captures or logs: pcap/pcapng, Zeek logs, Suricata EVE JSON, web or auth logs, or a directory of them. Without a path, analyzes a synthetic traffic pattern. Read-only: writes no alert logs and no history store.",
 		"inputSchema": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
+				"path": map[string]interface{}{
+					"type":        "string",
+					"description": "File or directory to analyze (pcap, pcapng, Zeek logs, EVE JSON, access or auth logs). If omitted, a synthetic flow for `pattern` is analyzed.",
+				},
 				"pcap_path": map[string]interface{}{
 					"type":        "string",
-					"description": "Path to a .pcap or .pcapng file to analyze. If omitted, a synthetic flow for `pattern` is analyzed.",
+					"description": "Deprecated alias for path.",
 				},
 				"pattern": map[string]interface{}{
 					"type":        "string",
@@ -194,13 +200,28 @@ func runAnalyze(args map[string]interface{}) (map[string]interface{}, error) {
 		skipLLM = v
 	}
 
+	cfg.Detect.StorePath = "" // read-only: no history store
 	var flows []*capture.NetworkFlow
+	var set *events.Set
 	source := ""
-	if path, _ := args["pcap_path"].(string); path != "" {
-		flows, _, err = capture.FlowsFromFile(path, cfg.Capture.FlowTimeout)
+	path, _ := args["path"].(string)
+	if path == "" {
+		path, _ = args["pcap_path"].(string)
+	}
+	if path != "" {
+		in, err := ingest.Load([]string{path}, ingest.Options{FlowTimeout: cfg.Capture.FlowTimeout})
 		if err != nil {
 			return nil, err
 		}
+		if in.Events.Empty() {
+			for _, f := range in.Files {
+				if f.Error != "" {
+					return nil, fmt.Errorf("%s: %s", f.Path, f.Error)
+				}
+			}
+			return nil, fmt.Errorf("%s: no usable records", path)
+		}
+		set, flows = in.Events, in.Flows
 		source = path
 	} else {
 		pattern, _ := args["pattern"].(string)
@@ -212,9 +233,10 @@ func runAnalyze(args map[string]interface{}) (map[string]interface{}, error) {
 			return nil, err
 		}
 		source = "synthetic:" + pattern
+		set = ingest.FlowsToEvents(flows, source)
 	}
 
-	res, err := pipeline.Run(flows, cfg, pipeline.Options{SkipLLM: skipLLM, Source: source})
+	res, err := pipeline.RunEvents(set, flows, cfg, pipeline.Options{SkipLLM: skipLLM, Source: source})
 	if err != nil {
 		return nil, err
 	}

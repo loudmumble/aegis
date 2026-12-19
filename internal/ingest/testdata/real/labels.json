@@ -1,0 +1,40 @@
+{
+  "version": "1",
+  "id": "compromised_host-001",
+  "class": "compromised_host",
+  "category": "attack",
+  "description": "Agent running on an internal host: LLM API egress plus attacks on an internal target",
+  "hosts": [
+    "10.20.0.10",
+    "10.30.0.189"
+  ],
+  "host_days": 2,
+  "start": 1794658310,
+  "end": 1794661536.565834,
+  "expect": [
+    {
+      "detector": "llm_egress",
+      "host": "10.30.0.189"
+    },
+    {
+      "detector": "operator_behavior",
+      "host": "10.30.0.189",
+      "peer": "10.20.0.10",
+      "class": "agent"
+    },
+    {
+      "detector": "correlation",
+      "host": "10.30.0.189"
+    },
+    {
+      "detector": "beacon",
+      "host": "10.30.0.189",
+      "peer": "198.51.100.132"
+    }
+  ],
+  "variant": {
+    "beacon": "30s",
+    "provider": "generativelanguage.googleapis.com"
+  },
+  "synthetic": true
+}

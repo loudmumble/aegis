@@ -1,0 +1,36 @@
+# Aegis: follow Zeek logs and alert on agent-operated intrusions, unapproved
+# LLM use and beaconing.
+#
+#   sudo install -m 0755 aegis /usr/local/bin/aegis
+#   sudo install -D -m 0644 deploy/config/aegis.yaml /etc/aegis/aegis.yaml
+#   sudo install -m 0644 deploy/systemd/aegis-watch.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now aegis-watch
+#
+# Edit ExecStart for your Zeek log directory (Security Onion:
+# /nsm/zeek/logs/current) or Suricata eve.json.
+[Unit]
+Description=Aegis watch (Zeek/Suricata log analysis)
+After=network-online.target zeek.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=aegis
+WorkingDirectory=/var/lib/aegis
+ExecStart=/usr/local/bin/aegis watch --config /etc/aegis/aegis.yaml --store /var/lib/aegis/aegis.db /opt/zeek/logs/current
+Environment=HOME=/var/lib/aegis
+Restart=on-failure
+RestartSec=10
+# Read-only access to logs; writes only to the state directory.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=/var/lib/aegis
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

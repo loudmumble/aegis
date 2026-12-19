@@ -1,0 +1,6 @@
+[package]
+description = Logs what Aegis needs beyond Zeek's default logs: payload packet timing (aegis_pkts.log) for SSH keystroke timing, LLM token-stream shape and callbacks inside long connections. Pair it with the FoxIO JA4 package for JA4 in ssl.log.
+tags = aegis, ai agents, llm, beaconing, ssh, tls
+script_dir = scripts
+version = 0.1.0
+suggests = zeek/foxio/ja4 *

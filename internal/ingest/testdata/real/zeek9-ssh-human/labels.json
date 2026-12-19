@@ -1,0 +1,16 @@
+{
+  "version": "1",
+  "id": "benign_ssh_admin-001",
+  "class": "benign_ssh_admin",
+  "category": "benign",
+  "description": "Administrator typing in an SSH session",
+  "hosts": [
+    "10.12.0.64",
+    "10.20.0.30"
+  ],
+  "host_days": 2,
+  "start": 1795716255,
+  "end": 1795717506.244643,
+  "expect": null,
+  "synthetic": true
+}

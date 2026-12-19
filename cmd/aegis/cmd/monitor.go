@@ -74,9 +74,9 @@ kept and all others are deleted. Stop with Ctrl-C (a final analysis runs).`,
 		}
 		defer func() {
 			if tcpdump.Process != nil {
-				tcpdump.Process.Signal(syscall.SIGTERM)
+				_ = tcpdump.Process.Signal(syscall.SIGTERM)
 			}
-			tcpdump.Wait()
+			_ = tcpdump.Wait() // exits non-zero after SIGTERM
 		}()
 
 		src, err := capture.NewPacketSource(stdout)

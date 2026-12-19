@@ -1,0 +1,121 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CGO_ENABLED: "0"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - name: Coverage >= 80% in detection packages
+        run: scripts/check-coverage.sh 80
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.1.6
+
+  eval:
+    # Scores Aegis on the held-out split of the generated dataset. Fails on a
+    # missed roadmap gate or on any metric worse than eval/baseline.json.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go build -o aegis .
+      - run: ./aegis dataset generate -o ds --seed 7 --per-class 8
+      - name: Gates and regressions (pcap input)
+        run: ./aegis eval -d ds --gates --legacy-baseline eval/baseline-legacy.json --baseline eval/baseline.json
+      - name: Gates and regressions (Zeek-log input)
+        run: ./aegis eval -d ds --input zeek --gates --legacy-baseline eval/baseline-legacy.json --baseline eval/baseline-zeek.json
+      - name: Generated SIEM content is up to date
+        run: |
+          ./aegis export sigma -o sigma-out
+          diff -r deploy/sigma sigma-out
+          python3 scripts/gen-kibana-objects.py --check
+
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { pkg: ./internal/capture, name: FuzzPacketSource }
+          - { pkg: ./internal/capture, name: FuzzDecode }
+          - { pkg: ./internal/ingest, name: FuzzParseText }
+          - { pkg: ./internal/ingest, name: FuzzParseClientHello }
+          - { pkg: ./internal/ingest, name: FuzzParseDNS }
+          - { pkg: ./internal/ingest, name: FuzzPktSeries }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test ${{ matrix.target.pkg }} -run '^$' -fuzz '^${{ matrix.target.name }}$' -fuzztime 60s
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target.name }}
+          path: "**/testdata/fuzz/**"
+
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test ./internal/engine -run '^$' -bench . -benchtime 5x -count 3 | tee bench.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench
+          path: bench.txt
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t aegis:ci .
+      - name: Image finds the compromised host in the bundled real Zeek logs
+        run: |
+          mkdir -p logs data && chmod 777 data
+          for f in internal/ingest/testdata/real/zeek9/*.log.gz; do gunzip -c "$f" > "logs/$(basename "${f%.gz}")"; done
+          docker run --rm -v "$PWD/logs:/logs:ro" -v "$PWD/data:/data" aegis:ci watch --once --config /etc/aegis/aegis.yaml /logs
+          test -s data/alerts.jsonl
+          grep -q '"rule"' data/alerts.jsonl
+
+  release-dry-run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: release --snapshot --clean --skip=sign,sbom

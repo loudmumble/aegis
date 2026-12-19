@@ -99,7 +99,7 @@ func TestRunConsumesStream(t *testing.T) {
 	if err := m.Run(context.Background(), src); err != nil {
 		t.Fatal(err)
 	}
-	if m.AlertsRaised != 1 || !strings.Contains(out.String(), "C2 Beaconing") {
+	if m.AlertsRaised != 1 || !strings.Contains(out.String(), "Periodic callbacks") {
 		t.Errorf("expected a beaconing alert at end of stream:\n%s", out)
 	}
 }

@@ -119,6 +119,8 @@ type AlertConfig struct {
 	WebhookURL     string `json:"webhook_url" yaml:"webhook_url"`
 	WebhookEnabled bool   `json:"webhook_enabled" yaml:"webhook_enabled"`
 	MinSeverity    string `json:"min_severity" yaml:"min_severity"`
+	// OutputFormat of the JSON alert log and webhook: native, ecs or ocsf.
+	OutputFormat string `json:"output_format" yaml:"output_format"`
 }
 
 // DefaultAlertConfig returns an AlertConfig with sensible defaults.
@@ -130,6 +132,7 @@ func DefaultAlertConfig() AlertConfig {
 		WebhookURL:     "",
 		WebhookEnabled: false,
 		MinSeverity:    "low",
+		OutputFormat:   "native",
 	}
 }
 
@@ -140,6 +143,7 @@ type AegisConfig struct {
 	Cadence CadenceConfig `json:"cadence" yaml:"cadence"`
 	Rules   RulesConfig   `json:"rules" yaml:"rules"`
 	Alerts  AlertConfig   `json:"alerts" yaml:"alerts"`
+	Detect  DetectConfig  `json:"detect" yaml:"detect"`
 	Verbose bool          `json:"verbose" yaml:"verbose"`
 }
 
@@ -152,6 +156,7 @@ func DefaultConfig() AegisConfig {
 		Cadence: DefaultCadenceConfig(),
 		Rules:   DefaultRulesConfig(),
 		Alerts:  DefaultAlertConfig(),
+		Detect:  DefaultDetectConfig(),
 		Verbose: false,
 	}
 }
@@ -200,6 +205,11 @@ func (c *AegisConfig) Validate() error {
 	if !ok {
 		return fmt.Errorf("alerts.min_severity %q is not one of %v", c.Alerts.MinSeverity, ValidSeverities)
 	}
+	switch c.Alerts.OutputFormat {
+	case "native", "ecs", "ocsf":
+	default:
+		return fmt.Errorf("alerts.output_format %q is not one of native, ecs, ocsf", c.Alerts.OutputFormat)
+	}
 	if c.Cadence.MinPacketsForAnalysis < 3 {
 		return fmt.Errorf("cadence.min_packets_for_analysis must be >= 3")
 	}
@@ -215,6 +225,9 @@ func (c *AegisConfig) Validate() error {
 	if c.Alerts.WebhookEnabled && c.Alerts.WebhookURL == "" {
 		return fmt.Errorf("alerts.webhook_enabled is true but alerts.webhook_url is empty")
 	}
+	if err := c.Detect.Validate(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -224,6 +237,11 @@ func (c *AegisConfig) Validate() error {
 func (c *AegisConfig) EnsureDirs() error {
 	if c.Alerts.JSONLogEnabled {
 		if err := os.MkdirAll(filepath.Dir(c.Alerts.JSONLogPath), 0o755); err != nil {
+			return err
+		}
+	}
+	if c.Detect.StorePath != "" {
+		if err := os.MkdirAll(filepath.Dir(c.Detect.StorePath), 0o755); err != nil {
 			return err
 		}
 	}
