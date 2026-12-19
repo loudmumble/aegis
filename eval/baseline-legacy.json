@@ -1,0 +1,15 @@
+{
+  "engine": "legacy",
+  "mode": "pcap",
+  "split": "test",
+  "metrics": {
+    "agent_intrusion_recall": 0,
+    "beacon_recall": 0,
+    "benign_false_alerts_per_host_week": 3.5805,
+    "correlation_recall": 0,
+    "human_as_agent_rate": 1,
+    "llm_egress_precision_known_providers": 0,
+    "llm_egress_recall": 0,
+    "scanner_as_agent_rate": 0
+  }
+}

@@ -2,6 +2,7 @@ package capture
 
 import (
 	"math"
+	"reflect"
 	"testing"
 )
 
@@ -378,10 +379,10 @@ func TestGenerateDeterministic(t *testing.T) {
 	a, _ := GeneratePackets("agent", 7)
 	b, _ := GeneratePackets("agent", 7)
 	c, _ := GeneratePackets("agent", 8)
-	if len(a) != len(b) || a[10] != b[10] {
+	if len(a) != len(b) || !reflect.DeepEqual(a[10], b[10]) {
 		t.Error("expected identical output for the same seed")
 	}
-	if a[10] == c[10] {
+	if reflect.DeepEqual(a[10], c[10]) {
 		t.Error("expected different output for a different seed")
 	}
 }

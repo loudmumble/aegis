@@ -11,20 +11,31 @@ import (
 	"testing"
 
 	"github.com/loudmumble/aegis/internal/version"
+	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
 
 func resetCmdFlags() {
-	for _, c := range append(rootCmd.Commands(), rootCmd) {
+	var visit func(c *cobra.Command)
+	visit = func(c *cobra.Command) {
 		c.Flags().VisitAll(func(f *pflag.Flag) {
 			if sv, ok := f.Value.(pflag.SliceValue); ok {
-				sv.Replace(nil)
+				def := strings.Trim(f.DefValue, "[]")
+				if def == "" {
+					sv.Replace(nil)
+				} else {
+					sv.Replace(strings.Split(def, ","))
+				}
 			} else {
 				f.Value.Set(f.DefValue)
 			}
 			f.Changed = false
 		})
+		for _, sub := range c.Commands() {
+			visit(sub)
+		}
 	}
+	visit(rootCmd)
 }
 
 // inTempDir runs the test with the working directory set to a temp dir so
@@ -103,10 +114,12 @@ func TestGenerateWritesPcapAndAnalyzeReadsIt(t *testing.T) {
 		}
 	}
 
+	// Default detectors: the token stream is an LLM-like stream to an
+	// unknown endpoint, and the beacon is in-session callbacks.
 	cases := map[string]string{
-		"agent.pcap":  "AEGIS-001",
-		"mixed.pcap":  "AEGIS-003",
-		"beacon.pcap": "AEGIS-008",
+		"agent.pcap":  "AEGIS-E03",
+		"mixed.pcap":  "AEGIS-E03",
+		"beacon.pcap": "AEGIS-B02",
 	}
 	for file, rule := range cases {
 		stdout, _, err := executeCmd("analyze", file, "--skip-llm")
@@ -116,16 +129,34 @@ func TestGenerateWritesPcapAndAnalyzeReadsIt(t *testing.T) {
 		if !strings.Contains(stdout, rule) {
 			t.Errorf("analyze %s: expected %s in output:\n%s", file, rule, stdout)
 		}
+		if strings.Contains(stdout, "AEGIS-00") {
+			t.Errorf("analyze %s: legacy rules must not run outside research mode:\n%s", file, stdout)
+		}
 		if !strings.Contains(stdout, "Source: "+file) {
 			t.Errorf("analyze %s: output does not name the file", file)
+		}
+	}
+	// Research mode keeps the legacy token-cadence rules available.
+	research := map[string]string{
+		"agent.pcap":  "AEGIS-002",
+		"mixed.pcap":  "AEGIS-003",
+		"beacon.pcap": "AEGIS-008",
+	}
+	for file, rule := range research {
+		stdout, _, err := executeCmd("analyze", file, "--skip-llm", "--research")
+		if err != nil {
+			t.Fatalf("analyze --research %s: %v", file, err)
+		}
+		if !strings.Contains(stdout, rule) || !strings.Contains(stdout, "Research mode") {
+			t.Errorf("analyze --research %s: expected %s in output:\n%s", file, rule, stdout)
 		}
 	}
 	stdout, _, err := executeCmd("analyze", "human.pcap", "--skip-llm")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "No rules triggered") {
-		t.Errorf("human traffic should not trigger rules:\n%s", stdout)
+	if !strings.Contains(stdout, "No findings") {
+		t.Errorf("human traffic should not raise findings:\n%s", stdout)
 	}
 }
 
@@ -170,8 +201,15 @@ func TestAnalyzeSyntheticPattern(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "synthetic:mixed") || !strings.Contains(stdout, "mixed      1") {
+	if !strings.Contains(stdout, "synthetic:mixed") || !strings.Contains(stdout, "AEGIS-E03") {
 		t.Errorf("unexpected output:\n%s", stdout)
+	}
+	stdout, _, err = executeCmd("analyze", "--pattern", "mixed", "--skip-llm", "--research")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout, "mixed      1") {
+		t.Errorf("research mode should classify the session as mixed:\n%s", stdout)
 	}
 }
 
@@ -189,8 +227,11 @@ func TestAnalyzeWritesAlertAndAnalysisLogs(t *testing.T) {
 	if err := json.Unmarshal(bytes.Split(data, []byte("\n"))[0], &alert); err != nil {
 		t.Fatal(err)
 	}
-	if alert["source"] != "a.pcap" || alert["type"] != "agent" {
+	if alert["source"] != "a.pcap" || alert["detector"] != "llm_egress" || alert["type"] != "llm_stream_unknown_endpoint" {
 		t.Errorf("unexpected alert: %v", alert)
+	}
+	if tr, ok := alert["triage"].(map[string]interface{}); !ok || tr["why"] == "" || tr["suppress"] == "" {
+		t.Errorf("alert lacks triage text: %v", alert)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "aegis-data", "analyses.jsonl")); err != nil {
 		t.Errorf("analyses log not written: %v", err)
@@ -221,7 +262,7 @@ func TestAnalyzeJSONOutput(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
 		t.Fatalf("stdout is not pure JSON: %v\n%s", err, stdout)
 	}
-	if out["flows_analyzed"].(float64) != 1 {
+	if out["findings_count"].(float64) != 1 || out["flows_extracted"].(float64) != 1 {
 		t.Errorf("unexpected summary: %v", out)
 	}
 }
