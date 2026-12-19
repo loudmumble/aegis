@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -165,11 +166,12 @@ func TestDNSRoundTrip(t *testing.T) {
 func sampleSet() *events.Set {
 	ok := true
 	return &events.Set{
-		Conns: []events.Conn{{TS: 1700000000.5, UID: "C1", OrigH: "10.0.0.5", OrigP: 50000, RespH: "192.0.2.10", RespP: 443, Proto: "tcp", Service: "ssl", Duration: 12.25, OrigBytes: 900, RespBytes: 52000, OrigPkts: 12, RespPkts: 40, ConnState: "SF"}},
-		HTTP:  []events.HTTP{{TS: 1700000001, UID: "C2", OrigH: "10.0.0.5", OrigP: 50001, RespH: "10.20.0.10", RespP: 80, Method: "GET", Host: "intranet", URI: "/a b?x=1", Status: 200, UserAgent: "curl/8.0", RespLen: 120}},
-		DNS:   []events.DNS{{TS: 1700000002, UID: "C3", OrigH: "10.0.0.5", RespH: "10.0.0.53", Query: "api.openai.com", QType: "A", Answers: []string{"192.0.2.10", "192.0.2.11"}}},
-		TLS:   []events.TLS{{TS: 1700000003, UID: "C1", OrigH: "10.0.0.5", OrigP: 50000, RespH: "192.0.2.10", RespP: 443, Version: "TLSv13", SNI: "api.openai.com", JA4: "t13d1516h2_8daaf6152771_e5627efa2ab1", Established: true}},
-		SSH:   []events.SSH{{TS: 1700000004, UID: "C4", OrigH: "10.0.0.5", OrigP: 50002, RespH: "10.20.0.30", RespP: 22, AuthSuccess: &ok, AuthAttempts: 1, Client: "SSH-2.0-OpenSSH_9.6"}},
+		Conns: []events.Conn{{TS: 1700000000.5, UID: "C1", OrigH: "10.0.0.5", OrigP: 50000, RespH: "192.0.2.10", RespP: 443, Proto: "tcp", Service: "ssl", Duration: 12.25, OrigBytes: 900, RespBytes: 52000, OrigPkts: 12, RespPkts: 40, ConnState: "SF",
+			Pkts: []events.Pkt{{T: 1700000000.6, Dir: 1, Len: 517}, {T: 1700000000.65, Dir: -1, Len: 1448}, {T: 1700000002.0004, Dir: -1, Len: 90}}}},
+		HTTP: []events.HTTP{{TS: 1700000001, UID: "C2", OrigH: "10.0.0.5", OrigP: 50001, RespH: "10.20.0.10", RespP: 80, Method: "GET", Host: "intranet", URI: "/a b?x=1", Status: 200, UserAgent: "curl/8.0", RespLen: 120}},
+		DNS:  []events.DNS{{TS: 1700000002, UID: "C3", OrigH: "10.0.0.5", RespH: "10.0.0.53", Query: "api.openai.com", QType: "A", Answers: []string{"192.0.2.10", "192.0.2.11"}}},
+		TLS:  []events.TLS{{TS: 1700000003, UID: "C1", OrigH: "10.0.0.5", OrigP: 50000, RespH: "192.0.2.10", RespP: 443, Version: "TLSv13", SNI: "api.openai.com", JA4: "t13d1516h2_8daaf6152771_e5627efa2ab1", Established: true}},
+		SSH:  []events.SSH{{TS: 1700000004, UID: "C4", OrigH: "10.0.0.5", OrigP: 50002, RespH: "10.20.0.30", RespP: 22, AuthSuccess: &ok, AuthAttempts: 1, Client: "SSH-2.0-OpenSSH_9.6"}},
 	}
 }
 
@@ -199,6 +201,26 @@ func TestZeekRoundTrip(t *testing.T) {
 	out, _, _ = ReadZeek(&buf, "")
 	if len(out.DNS[0].Answers) != 2 {
 		t.Errorf("dns answers lost: %+v", out.DNS[0])
+	}
+	buf.Reset()
+	WriteZeek(&buf, ZeekPkts, in)
+	out, _, _ = ReadZeek(&buf, "")
+	if len(out.Series) != 1 || len(out.Series[0].Pkts) != 3 || out.Series[0].UID != "C1" {
+		t.Fatalf("packet series lost: %+v", out.Series)
+	}
+	if p := out.Series[0].Pkts[2]; p.Dir != -1 || p.Len != 90 || math.Abs(p.T-1700000002.0004) > 0.0002 {
+		t.Errorf("packet = %+v", p)
+	}
+	conns := sampleSet()
+	conns.Conns[0].Pkts = nil
+	conns.Series = out.Series
+	if conns.AttachSeries() != 1 || len(conns.Conns[0].Pkts) != 3 {
+		t.Error("series not attached by uid")
+	}
+	for _, bad := range []string{"", "abc", "12*5", "-1+5", "1+x"} {
+		if _, ok := parsePktSeries(1, bad); ok {
+			t.Errorf("parsePktSeries(%q) should fail", bad)
+		}
 	}
 	buf.Reset()
 	WriteZeek(&buf, "conn", in)

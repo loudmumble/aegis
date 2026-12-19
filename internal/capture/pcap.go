@@ -287,7 +287,11 @@ func parseTSResol(opts []byte, order binary.ByteOrder, def float64) float64 {
 			}
 			return d
 		}
-		opts = opts[4+((l+3)&^3):]
+		next := 4 + ((l + 3) &^ 3)
+		if next > len(opts) {
+			break
+		}
+		opts = opts[next:]
 	}
 	return def
 }

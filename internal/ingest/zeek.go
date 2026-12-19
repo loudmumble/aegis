@@ -21,7 +21,14 @@ const (
 	ZeekDNS  = "dns"
 	ZeekSSL  = "ssl"
 	ZeekSSH  = "ssh"
+	// ZeekPkts is aegis_pkts.log from the Aegis Zeek package: payload packet
+	// timing for SSH and web connections (keystroke timing, token streams,
+	// callbacks inside long connections).
+	ZeekPkts = "aegis_pkts"
 )
+
+// MaxSeriesPkts caps the packets per connection in aegis_pkts.log.
+const MaxSeriesPkts = 2000
 
 // zeekFields are the columns Aegis writes for each log kind. Readers accept
 // any column order and ignore columns they don't use.
@@ -31,6 +38,7 @@ var zeekFields = map[string][]string{
 	ZeekDNS:  {"ts", "uid", "id.orig_h", "id.orig_p", "id.resp_h", "id.resp_p", "proto", "query", "qtype_name", "answers"},
 	ZeekSSL:  {"ts", "uid", "id.orig_h", "id.orig_p", "id.resp_h", "id.resp_p", "version", "server_name", "established", "ja3", "ja4"},
 	ZeekSSH:  {"ts", "uid", "id.orig_h", "id.orig_p", "id.resp_h", "id.resp_p", "auth_success", "auth_attempts", "client"},
+	ZeekPkts: {"ts", "uid", "id.orig_h", "id.orig_p", "id.resp_h", "id.resp_p", "pkts"},
 }
 
 var zeekTypes = map[string]string{
@@ -40,11 +48,11 @@ var zeekTypes = map[string]string{
 	"uri": "string", "user_agent": "string", "request_body_len": "count", "response_body_len": "count",
 	"status_code": "count", "query": "string", "qtype_name": "string", "answers": "vector[string]",
 	"version": "string", "server_name": "string", "established": "bool", "ja3": "string", "ja4": "string",
-	"auth_success": "bool", "auth_attempts": "count", "client": "string",
+	"auth_success": "bool", "auth_attempts": "count", "client": "string", "pkts": "string",
 }
 
 // ZeekKinds lists the kinds in a fixed order.
-var ZeekKinds = []string{ZeekConn, ZeekHTTP, ZeekDNS, ZeekSSL, ZeekSSH}
+var ZeekKinds = []string{ZeekConn, ZeekHTTP, ZeekDNS, ZeekSSL, ZeekSSH, ZeekPkts}
 
 // zeekRow is one parsed log line: field name → raw value ("" for unset).
 type zeekRow map[string]string
@@ -328,11 +336,69 @@ func addZeekRow(set *events.Set, kind string, r zeekRow) bool {
 			TS: ts, UID: r.str("uid"), OrigH: oh, OrigP: op, RespH: rh, RespP: rp,
 			AuthSuccess: r.boolp("auth_success"), AuthAttempts: int(r.int("auth_attempts")), Client: r.str("client"),
 		})
+	case ZeekPkts:
+		pk, ok := parsePktSeries(ts, r.str("pkts"))
+		if !ok {
+			return false
+		}
+		set.Series = append(set.Series, events.PktSeries{TS: ts, UID: r.str("uid"), Pkts: pk})
 	default:
 		return false
 	}
 	return true
 }
+
+// parsePktSeries decodes the pkts column: space-separated tokens
+// "<ms since ts><+|-><payload bytes>", "+" for originator packets.
+func parsePktSeries(ts float64, v string) ([]events.Pkt, bool) {
+	fields := strings.Fields(v)
+	if len(fields) == 0 {
+		return nil, false
+	}
+	out := make([]events.Pkt, 0, len(fields))
+	for _, tok := range fields {
+		i := strings.IndexAny(tok, "+-")
+		if i <= 0 {
+			return nil, false
+		}
+		ms, err1 := strconv.ParseFloat(tok[:i], 64)
+		n, err2 := strconv.Atoi(tok[i+1:])
+		if err1 != nil || err2 != nil || ms < 0 || n < 0 {
+			return nil, false
+		}
+		dir := int8(1)
+		if tok[i] == '-' {
+			dir = -1
+		}
+		out = append(out, events.Pkt{T: ts + ms/1000, Dir: dir, Len: n})
+	}
+	return out, true
+}
+
+// formatPktSeries encodes packets for the pkts column.
+func formatPktSeries(ts float64, pkts []events.Pkt) string {
+	var b strings.Builder
+	for i, p := range pkts {
+		if i >= MaxSeriesPkts {
+			break
+		}
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(strconv.FormatFloat((p.T-ts)*1000, 'f', 1, 64))
+		if p.Dir > 0 {
+			b.WriteByte('+')
+		} else {
+			b.WriteByte('-')
+		}
+		b.WriteString(strconv.Itoa(p.Len))
+	}
+	return b.String()
+}
+
+// SeriesPorts are the responder ports whose packet timing the Aegis Zeek
+// package logs by default.
+var SeriesPorts = map[int]bool{22: true, 80: true, 443: true, 8000: true, 8080: true, 8443: true}
 
 // ---- writing ----
 
@@ -352,14 +418,14 @@ func WriteZeek(w io.Writer, kind string, set *events.Set) error {
 	row := func(vals ...string) {
 		for i, v := range vals {
 			if i > 0 {
-				bw.WriteByte('\t')
+				_ = bw.WriteByte('\t')
 			}
 			if v == "" {
 				v = "-"
 			}
-			bw.WriteString(escapeZeek(v))
+			_, _ = bw.WriteString(escapeZeek(v)) // errors resurface at Flush
 		}
-		bw.WriteByte('\n')
+		_ = bw.WriteByte('\n')
 	}
 	f := func(v float64) string { return strconv.FormatFloat(v, 'f', 6, 64) }
 	i := func(v int64) string { return strconv.FormatInt(v, 10) }
@@ -401,6 +467,20 @@ func WriteZeek(w io.Writer, kind string, set *events.Set) error {
 			}
 			row(f(s.TS), s.UID, s.OrigH, i(int64(s.OrigP)), s.RespH, i(int64(s.RespP)), as, i(int64(s.AuthAttempts)), s.Client)
 		}
+	case ZeekPkts:
+		// Like the Zeek package: TCP connections to the monitored ports.
+		for _, c := range set.Conns {
+			if c.Proto != "tcp" || !SeriesPorts[c.RespP] || len(c.Pkts) == 0 {
+				continue
+			}
+			start := c.Pkts[0].T
+			row(f(start), c.UID, c.OrigH, i(int64(c.OrigP)), c.RespH, i(int64(c.RespP)), formatPktSeries(start, c.Pkts))
+		}
+		for _, p := range set.Series {
+			if len(p.Pkts) > 0 {
+				row(f(p.TS), p.UID, "", "", "", "", formatPktSeries(p.TS, p.Pkts))
+			}
+		}
 	}
 	fmt.Fprintf(bw, "#close\t%s\n", time.Unix(0, 0).UTC().Format("2006-01-02-15-04-05"))
 	return bw.Flush()
@@ -435,6 +515,14 @@ func KindCount(set *events.Set, kind string) int {
 		return len(set.TLS)
 	case ZeekSSH:
 		return len(set.SSH)
+	case ZeekPkts:
+		n := len(set.Series)
+		for _, c := range set.Conns {
+			if c.Proto == "tcp" && SeriesPorts[c.RespP] && len(c.Pkts) > 0 {
+				n++
+			}
+		}
+		return n
 	}
 	return 0
 }

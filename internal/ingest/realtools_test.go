@@ -13,15 +13,20 @@ import (
 // TestRealToolOutput runs the engine on logs written by real Zeek and real
 // Suricata (see testdata/real/README.md) and checks every labeled detection.
 func TestRealToolOutput(t *testing.T) {
-	labels, err := dataset.ReadLabels(filepath.Join("testdata", "real", "labels.json"))
-	if err != nil {
-		t.Fatal(err)
+	real := filepath.Join("testdata", "real")
+	cases := []struct{ name, path, labels string }{
+		{"zeek 9.0.2 compromised host", filepath.Join(real, "zeek9"), filepath.Join(real, "labels.json")},
+		{"suricata 7.0.3 compromised host", filepath.Join(real, "suricata7-eve.json.gz"), filepath.Join(real, "labels.json")},
+		{"zeek 9.0.2 + aegis package, agent in ssh", filepath.Join(real, "zeek9-ssh"), filepath.Join(real, "zeek9-ssh", "labels.json")},
+		{"zeek 9.0.2 + aegis package, admin typing in ssh", filepath.Join(real, "zeek9-ssh-human"), filepath.Join(real, "zeek9-ssh-human", "labels.json")},
 	}
-	for name, path := range map[string]string{
-		"zeek 9.0.2":     filepath.Join("testdata", "real", "zeek9"),
-		"suricata 7.0.3": filepath.Join("testdata", "real", "suricata7-eve.json.gz"),
-	} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range cases {
+		labels, err := dataset.ReadLabels(tc.labels)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := tc.path
+		t.Run(tc.name, func(t *testing.T) {
 			res, err := ingest.Load([]string{path}, ingest.Options{})
 			if err != nil {
 				t.Fatal(err)
@@ -32,8 +37,14 @@ func TestRealToolOutput(t *testing.T) {
 				}
 			}
 			c := res.Events.Counts()
-			if c["conn"] < 100 || c["http"] < 100 || c["tls"] < 10 || c["dns"] < 1 {
+			if c["conn"] == 0 {
+				t.Errorf("no connections read: %v", c)
+			}
+			if labels.Class == "compromised_host" && (c["conn"] < 100 || c["http"] < 100 || c["tls"] < 10 || c["dns"] < 1) {
 				t.Errorf("record counts look wrong: %v", c)
+			}
+			if labels.Class != "compromised_host" && c["pkts"] == 0 {
+				t.Errorf("aegis_pkts.log not read: %v", c)
 			}
 			for _, d := range res.Events.DNS {
 				if d.OrigH == "10.0.0.53" {

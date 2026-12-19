@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strings"
 )
 
 // PairConn is one connection of a source→destination pair, as kept for
@@ -136,14 +135,4 @@ func describeInterval(s float64) string {
 	default:
 		return fmt.Sprintf("%.1fs", s)
 	}
-}
-
-func joinNonEmpty(parts ...string) string {
-	var out []string
-	for _, p := range parts {
-		if p != "" {
-			out = append(out, p)
-		}
-	}
-	return strings.Join(out, ", ")
 }

@@ -1,0 +1,30 @@
+title: 'Aegis: agent-like operator driving HTTP requests'
+id: 98db6359-2d07-477e-a500-0774bd1da890
+status: experimental
+description: 'Sustained machine-paced requests with adaptive retries, variants or enumeration against a target.'
+references:
+    - https://github.com/loudmumble/aegis
+author: Aegis
+date: 2026-12-19
+tags:
+    - attack.initial-access
+    - attack.t1190
+    - attack.reconnaissance
+    - attack.t1595.002
+logsource:
+    product: aegis
+    service: findings
+detection:
+    selection:
+        rule.id: 'AEGIS-O01'
+        aegis.class: 'agent'
+    condition: selection
+fields:
+    - source.ip
+    - destination.ip
+    - destination.domain
+    - aegis.confidence
+    - aegis.triage.why
+falsepositives:
+    - 'Authorized automated testing'
+level: low

@@ -20,7 +20,7 @@ import (
 )
 
 // Version is the current Aegis version.
-const Version = version.Version
+var Version = version.Version
 
 // maxRecords caps how many trailing records are read from each log file.
 const maxRecords = 5000
@@ -202,7 +202,7 @@ func NewRouter(store *Store) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write([]byte(DashboardHTML))
+		_, _ = w.Write([]byte(DashboardHTML))
 	})
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -239,7 +239,7 @@ func NewRouter(store *Store) http.Handler {
 
 func writeJSON(w http.ResponseWriter, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(data)
+	_ = json.NewEncoder(w).Encode(data) // client went away; nothing to report
 }
 
 func readOnly(next http.Handler) http.Handler {

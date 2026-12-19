@@ -149,3 +149,72 @@ func TestEngineAcrossRestarts(t *testing.T) {
 		t.Errorf("after 3 days: beacon=%v correlation=%v: %+v", beacon, corr, last.Findings)
 	}
 }
+
+// TestErrorsSurface checks that database failures reach the caller instead
+// of being dropped: a closed store and a corrupt stored finding.
+func TestErrorsSurface(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "a.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := engine.Finding{Detector: engine.DetBeacon, Host: "10.0.0.1", Peer: "203.0.113.1", Day: "2026-01-01", Severity: "high", FirstSeen: 1, LastSeen: 2}
+	if _, err := s.SaveFindings([]engine.Finding{f}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE findings SET body = '{not json'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.HostFindings("10.0.0.1", 0); err == nil {
+		t.Error("corrupt finding body not reported by HostFindings")
+	}
+	if _, err := s.Findings(0, 0); err == nil {
+		t.Error("corrupt finding body not reported by Findings")
+	}
+	if err := s.AddPairConns(nil); err != nil {
+		t.Errorf("empty AddPairConns: %v", err)
+	}
+	s.Close()
+	pc := []engine.PairConn{{Src: "a", Dst: "b", TS: 1}}
+	if err := s.AddPairConns(pc); err == nil {
+		t.Error("AddPairConns on a closed store succeeded")
+	}
+	if _, err := s.PairHistory("a", "b", 0); err == nil {
+		t.Error("PairHistory on a closed store succeeded")
+	}
+	if _, err := s.SaveFindings([]engine.Finding{f}); err == nil {
+		t.Error("SaveFindings on a closed store succeeded")
+	}
+	if _, err := s.HostFindings("x", 0); err == nil {
+		t.Error("HostFindings on a closed store succeeded")
+	}
+	if _, err := s.Findings(0, 5); err == nil {
+		t.Error("Findings on a closed store succeeded")
+	}
+	if _, err := s.Prune(10); err == nil {
+		t.Error("Prune on a closed store succeeded")
+	}
+}
+
+// TestSchemaConflicts: a table with the wrong shape makes writes fail with
+// an error, not a panic.
+func TestSchemaConflicts(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "b.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.db.Exec(`DROP TABLE pair_conns; CREATE TABLE pair_conns(x INTEGER); DROP TABLE findings; CREATE TABLE findings(key TEXT PRIMARY KEY, severity_rank INTEGER, first_seen REAL)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddPairConns([]engine.PairConn{{Src: "a", Dst: "b", TS: 1}}); err == nil {
+		t.Error("insert into a broken pair_conns succeeded")
+	}
+	if _, err := s.SaveFindings([]engine.Finding{{Detector: "beacon", Host: "h", Severity: "low"}}); err == nil {
+		t.Error("insert into a broken findings table succeeded")
+	}
+	if _, err := s.db.Exec(`INSERT INTO findings(key, severity_rank, first_seen) VALUES ('k', 'not-a-number', 'x')`); err == nil {
+		if _, err := s.SaveFindings([]engine.Finding{{Detector: "beacon", Host: "h", Severity: "low"}}); err == nil {
+			t.Error("save over a broken findings table succeeded")
+		}
+	}
+}

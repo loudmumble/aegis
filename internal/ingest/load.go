@@ -156,16 +156,8 @@ func loadFile(res *Result, path string, opts Options, fromDir bool) *FileReport 
 		}
 		set, skipped = pr.Events, pr.Stats.Skipped
 		res.Flows = append(res.Flows, pr.Flows...)
-	case FormatZeek:
-		set, skipped, err = ReadZeek(br, ZeekKindFromName(name))
-	case FormatEVE:
-		set, skipped, err = ReadEVE(br)
-	case FormatWebLog:
-		set, skipped, err = ReadWebLog(br, opts.WebHost)
-	case FormatAuthLog:
-		set, skipped, err = ReadAuthLog(br, opts.AuthYear)
-	case FormatProc:
-		set, skipped, err = ReadProcEvents(br)
+	case FormatZeek, FormatEVE, FormatWebLog, FormatAuthLog, FormatProc:
+		set, skipped, err = ParseText(name, br, format, opts)
 	case "":
 		if fromDir {
 			return nil
@@ -186,6 +178,28 @@ func loadFile(res *Result, path string, opts Options, fromDir bool) *FileReport 
 		res.Events.Merge(set)
 	}
 	return rep
+}
+
+// ParseText parses a text input (every format except pcap) from r. name is
+// used to infer the Zeek log kind when the log has no #path header.
+func ParseText(name string, r io.Reader, format string, opts Options) (*events.Set, int, error) {
+	switch format {
+	case FormatZeek:
+		return ReadZeek(r, ZeekKindFromName(name))
+	case FormatEVE:
+		return ReadEVE(r)
+	case FormatWebLog:
+		host := opts.WebHost
+		if host == "" {
+			host = "web"
+		}
+		return ReadWebLog(r, host)
+	case FormatAuthLog:
+		return ReadAuthLog(r, opts.AuthYear)
+	case FormatProc:
+		return ReadProcEvents(r)
+	}
+	return nil, 0, fmt.Errorf("format %q is not a text log format", format)
 }
 
 // Detect guesses the format of a file from its name and first bytes.

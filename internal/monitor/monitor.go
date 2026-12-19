@@ -88,7 +88,7 @@ func (m *Monitor) engine() (*engine.Engine, error) {
 	}
 	e, err := engine.New(m.cfg.Detect, st)
 	if err != nil {
-		st.Close()
+		_ = st.Close()
 		return nil, err
 	}
 	m.eng = e
@@ -152,12 +152,12 @@ func (m *Monitor) closeSegment(keep bool) {
 	if m.seg == nil {
 		return
 	}
-	m.seg.bw.Flush()
+	_ = m.seg.bw.Flush() // a kept segment that failed to flush is still usable up to the error
 	m.seg.f.Close()
 	if keep && m.seg.records > 0 {
 		m.SegmentsKept = append(m.SegmentsKept, m.seg.path)
 	} else {
-		os.Remove(m.seg.path)
+		_ = os.Remove(m.seg.path)
 	}
 	m.seg = nil
 }

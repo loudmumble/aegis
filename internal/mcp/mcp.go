@@ -18,7 +18,7 @@ import (
 )
 
 // ServerVersion is the MCP server version.
-const ServerVersion = version.Version
+var ServerVersion = version.Version
 
 // Tool definitions for MCP.
 var tools = []map[string]interface{}{

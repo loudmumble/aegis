@@ -1,0 +1,29 @@
+title: 'Aegis: periodic callbacks across connections'
+id: c9a203c9-6636-4336-8c3c-e3ff03338847
+status: experimental
+description: 'A host contacted a destination at regular intervals with consistent sizes across its observed span.'
+references:
+    - https://github.com/loudmumble/aegis
+author: Aegis
+date: 2026-12-19
+tags:
+    - attack.command-and-control
+    - attack.t1071
+    - attack.t1573
+logsource:
+    product: aegis
+    service: findings
+detection:
+    selection:
+        rule.id: 'AEGIS-B01'
+        aegis.class: 'beacon'
+    condition: selection
+fields:
+    - source.ip
+    - destination.ip
+    - destination.domain
+    - aegis.confidence
+    - aegis.triage.why
+falsepositives:
+    - 'Telemetry, update checks and monitoring agents not allowlisted'
+level: low

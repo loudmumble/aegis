@@ -118,6 +118,11 @@ func (e *Engine) correlate(current []Finding) ([]Finding, error) {
 				f.Evidence = append(f.Evidence, fmt.Sprintf("%s [%s] %s (%s, confidence %.2f)", rf.ID, rf.Severity, rf.Title, rf.Day, rf.Confidence))
 			}
 		}
+		// The signals are not fully independent (one compromise can cause
+		// several), so the combined confidence is capped below certainty.
+		if f.Confidence > 0.99 {
+			f.Confidence = 0.99
+		}
 		f.finalize()
 		f.Confidence = round3(f.Confidence)
 		// A correlation is keyed per host and window start day so repeated

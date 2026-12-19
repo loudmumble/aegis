@@ -1,0 +1,28 @@
+title: 'Aegis: periodic callbacks inside a long-lived connection'
+id: 6edd7948-1633-4524-a48c-11e900f47eb2
+status: experimental
+description: 'Regular, variable-size exchanges inside one long connection.'
+references:
+    - https://github.com/loudmumble/aegis
+author: Aegis
+date: 2026-12-19
+tags:
+    - attack.command-and-control
+    - attack.t1071
+logsource:
+    product: aegis
+    service: findings
+detection:
+    selection:
+        rule.id: 'AEGIS-B02'
+        aegis.class: 'session_beacon'
+    condition: selection
+fields:
+    - source.ip
+    - destination.ip
+    - destination.domain
+    - aegis.confidence
+    - aegis.triage.why
+falsepositives:
+    - 'Application polling over persistent connections'
+level: low

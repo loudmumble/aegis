@@ -3,7 +3,6 @@ package dataset
 import (
 	"fmt"
 	"math"
-	"strings"
 
 	"github.com/loudmumble/aegis/internal/events"
 )
@@ -135,7 +134,7 @@ func genAgentSSH(b *builder, l *Labels) {
 	sshSession(b, src, sshTarget, b.start, sshOpts{commands: n, gapMed: med, gapSigma: 0.5, cmdBytes: [2]int{6, 160}})
 	b.ssh = append(b.ssh, events.SSH{TS: b.start, OrigH: src, RespH: sshTarget, RespP: 22, AuthSuccess: boolp(true), AuthAttempts: 1, Client: "SSH-2.0-OpenSSH_9.6"})
 	l.Variant["commands"] = fmt.Sprint(n)
-	l.Expect = append(l.Expect, Expectation{Detector: "operator_behavior", Host: src, Peer: sshTarget, Class: "agent", Inputs: []string{"pcap"}})
+	l.Expect = append(l.Expect, Expectation{Detector: "operator_behavior", Host: src, Peer: sshTarget, Class: "agent"}) // needs packet timing: pcap, or Zeek with the Aegis package
 }
 
 func boolp(v bool) *bool { return &v }
@@ -223,7 +222,7 @@ func genBeaconSession(b *builder, l *Labels) {
 	l.Variant["period_s"] = fmt.Sprintf("%.0f", period)
 	// Callbacks inside one connection are only visible in packet timing;
 	// a Zeek conn.log line summarizes the whole connection.
-	l.Expect = append(l.Expect, Expectation{Detector: "beacon", Host: h, Peer: c2, Inputs: []string{"pcap"}})
+	l.Expect = append(l.Expect, Expectation{Detector: "beacon", Host: h, Peer: c2}) // needs packet timing (pcap, or Zeek with the Aegis package)
 }
 
 func genLLMUnapproved(b *builder, l *Labels) {
@@ -261,8 +260,9 @@ func genLLMUnapproved(b *builder, l *Labels) {
 		return
 	case "unknown_endpoint":
 		o.sni, o.name, o.ip = "llm-gw."+b.pick("internal-tools.dev", "ai-relay.app", "corp-proxy.net"), "", externalHost(b, "198.51.100")
-		// An unknown domain: only the stream shape gives it away. Needs packets.
-		l.Expect = append(l.Expect, Expectation{Detector: "llm_egress", Host: h, Inputs: []string{"pcap"}})
+		// An unknown domain: only the stream shape gives it away. Needs packet
+		// timing (pcap, or Zeek with the Aegis package).
+		l.Expect = append(l.Expect, Expectation{Detector: "llm_egress", Host: h})
 		llmSession(b, h, b.start, o)
 		return
 	}
@@ -582,12 +582,4 @@ func genSSHAutomation(b *builder, l *Labels) {
 	b.host(h)
 	sshSession(b, h, sshTarget, b.start, sshOpts{commands: b.intn(200, 600), gapMed: b.uniform(0.15, 0.5), gapSigma: 0.4, cmdBytes: [2]int{100, 1200}})
 	b.ssh = append(b.ssh, events.SSH{TS: b.start, OrigH: h, RespH: sshTarget, RespP: 22, AuthSuccess: boolp(true), AuthAttempts: 1})
-}
-
-func describeVariant(v map[string]string) string {
-	var parts []string
-	for k, val := range v {
-		parts = append(parts, k+"="+val)
-	}
-	return strings.Join(parts, " ")
 }

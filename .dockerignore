@@ -1,0 +1,7 @@
+build/
+aegis-data/
+src/
+tests/
+.git/
+*.pcap
+*.pcapng

@@ -125,7 +125,7 @@ func TestSigmaRulesParse(t *testing.T) {
 		if sel["rule.id"] != r.RuleID {
 			t.Errorf("%s: selection %v", r.RuleID, sel)
 		}
-		if r.Sigma() != r.Sigma() || sigmaUUID(r.RuleID) != id {
+		if again := r.Sigma(); again != r.Sigma() || sigmaUUID(r.RuleID) != id {
 			t.Error("sigma output must be deterministic")
 		}
 	}

@@ -10,6 +10,10 @@ scenario (`compromised_host`, generated with `aegis dataset generate --seed 7
   `suricata -r capture.pcap -k none`, keeping only flow, http, dns and tls
   events.
 - `labels.json` — the scenario's ground truth.
+- `zeek9-ssh/` and `zeek9-ssh-human/` — Zeek 9.0.2 with the Aegis Zeek
+  package (`deploy/zeek/aegis`) loaded, on scenarios `agent_ssh-001` (an
+  agent sending whole commands over SSH) and `benign_ssh_admin-001` (a
+  person typing). Each directory holds its own `labels.json`.
 
 The traffic is synthetic; the log formats are real. Tests check that Aegis
 reads both tools' output and reaches the labeled detections from it.

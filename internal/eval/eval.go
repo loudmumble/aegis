@@ -140,17 +140,7 @@ func Run(ds *dataset.Dataset, o Options) (*Metrics, error) {
 	if err != nil {
 		return nil, err
 	}
-	det := o.Detect
-	if !o.Untuned {
-		det = dataset.SiteDetectConfig(ds.SiteDir(), det)
-	} else {
-		// keep provider ranges and JA4 (provider knowledge), drop site tuning
-		site := dataset.SiteDetectConfig(ds.SiteDir(), det)
-		det.Egress.ProviderCIDRsFile = site.Egress.ProviderCIDRsFile
-		det.Egress.JA4File = site.Egress.JA4File
-	}
-	// Each scenario is scored on its own; history must not leak between them.
-	det.StorePath = ""
+	det := runDetectConfig(ds, o)
 	if _, err := engine.New(det, nil); err != nil {
 		return nil, err
 	}
@@ -183,38 +173,14 @@ type finding struct {
 func scoreScenario(s *dataset.Scenario, o Options, det config.DetectConfig) ScenarioResult {
 	r := ScenarioResult{ID: s.Labels.ID, Class: s.Labels.Class, Category: s.Labels.Category, HostDays: s.Labels.HostDays,
 		DetTP: map[string]int{}, DetFP: map[string]int{}, DetEx: map[string]int{}, DetMt: map[string]int{}}
-	files := s.FilesWithZeekDir(o.Mode, o.LogDir)
-	if len(files) == 0 {
-		r.Error = "no input files for mode " + o.Mode
-		return r
-	}
-	in, err := ingest.Load(files, ingest.Options{FlowTimeout: 30, AuthYear: 2026})
+	fs, cands, err := scenarioFindings(s, o, det)
 	if err != nil {
 		r.Error = err.Error()
 		return r
 	}
-	var fs []finding
-	switch o.Engine {
-	case EngineLegacy:
-		fs = runLegacy(in, o.Cadence)
-	default:
-		eng, err := engine.New(det, nil)
-		if err != nil {
-			r.Error = err.Error()
-			return r
-		}
-		rep, err := eng.Run(in.Events)
-		if err != nil {
-			r.Error = err.Error()
-			return r
-		}
-		for _, f := range rep.Findings {
-			fs = append(fs, finding{f.Detector, f.Class, f.Host, f.Peer, f.PeerName, f.Severity, f.Title, f.Confidence})
-		}
-		for _, c := range rep.Candidates {
-			r.Cands = append(r.Cands, c)
-			r.CandOK = append(r.CandOK, candidateMatches(c, s.Labels.Expect, o.Mode))
-		}
+	for _, c := range cands {
+		r.Cands = append(r.Cands, c)
+		r.CandOK = append(r.CandOK, candidateMatches(c, s.Labels.Expect, o.Mode))
 	}
 	var expect []dataset.Expectation
 	for _, e := range s.Labels.Expect {
@@ -278,6 +244,50 @@ func scoreScenario(s *dataset.Scenario, o Options, det config.DetectConfig) Scen
 		}
 	}
 	return r
+}
+
+// runDetectConfig applies the dataset's site tuning (unless Untuned) and
+// clears the store so history does not leak between scenarios.
+func runDetectConfig(ds *dataset.Dataset, o Options) config.DetectConfig {
+	det := o.Detect
+	if !o.Untuned {
+		det = dataset.SiteDetectConfig(ds.SiteDir(), det)
+	} else {
+		// keep provider ranges and JA4 (provider knowledge), drop site tuning
+		site := dataset.SiteDetectConfig(ds.SiteDir(), det)
+		det.Egress.ProviderCIDRsFile = site.Egress.ProviderCIDRsFile
+		det.Egress.JA4File = site.Egress.JA4File
+	}
+	det.StorePath = ""
+	return det
+}
+
+// scenarioFindings runs the chosen engine on one scenario's input.
+func scenarioFindings(s *dataset.Scenario, o Options, det config.DetectConfig) ([]finding, []engine.Candidate, error) {
+	files := s.FilesWithZeekDir(o.Mode, o.LogDir)
+	if len(files) == 0 {
+		return nil, nil, fmt.Errorf("no input files for mode %s", o.Mode)
+	}
+	in, err := ingest.Load(files, ingest.Options{FlowTimeout: 30, AuthYear: 2026})
+	if err != nil {
+		return nil, nil, err
+	}
+	if o.Engine == EngineLegacy {
+		return runLegacy(in, o.Cadence), nil, nil
+	}
+	eng, err := engine.New(det, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	rep, err := eng.Run(in.Events)
+	if err != nil {
+		return nil, nil, err
+	}
+	var fs []finding
+	for _, f := range rep.Findings {
+		fs = append(fs, finding{f.Detector, f.Class, f.Host, f.Peer, f.PeerName, f.Severity, f.Title, f.Confidence})
+	}
+	return fs, rep.Candidates, nil
 }
 
 func nonEmpty(a, b string) string {

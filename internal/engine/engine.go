@@ -172,6 +172,7 @@ func stripPort(h string) string {
 // Run runs every enabled detector over set.
 func (e *Engine) Run(set *events.Set) (*Report, error) {
 	set.Sort()
+	set.AttachSeries()
 	c := e.buildCtx(set)
 	rep := &Report{Tags: map[string]int{}, Suppressed: map[string]int{}, Counts: set.Counts(), NewKeys: map[string]bool{}}
 	for _, t := range c.tags {

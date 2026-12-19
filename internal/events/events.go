@@ -128,16 +128,26 @@ type ProcConn struct {
 	SNI    string  `json:"sni,omitempty"`
 }
 
+// PktSeries is the payload packet series of one connection from a log
+// rather than a capture (the Aegis Zeek package's aegis_pkts.log). The
+// engine attaches it to the connection with the same UID.
+type PktSeries struct {
+	TS   float64 `json:"ts"`
+	UID  string  `json:"uid"`
+	Pkts []Pkt   `json:"pkts"`
+}
+
 // Set is all evidence from one or more inputs.
 type Set struct {
-	Conns   []Conn     `json:"conn,omitempty"`
-	HTTP    []HTTP     `json:"http,omitempty"`
-	DNS     []DNS      `json:"dns,omitempty"`
-	TLS     []TLS      `json:"tls,omitempty"`
-	SSH     []SSH      `json:"ssh,omitempty"`
-	Auth    []Auth     `json:"auth,omitempty"`
-	Proc    []ProcConn `json:"proc,omitempty"`
-	Sources []string   `json:"sources,omitempty"`
+	Conns   []Conn      `json:"conn,omitempty"`
+	HTTP    []HTTP      `json:"http,omitempty"`
+	DNS     []DNS       `json:"dns,omitempty"`
+	TLS     []TLS       `json:"tls,omitempty"`
+	SSH     []SSH       `json:"ssh,omitempty"`
+	Auth    []Auth      `json:"auth,omitempty"`
+	Proc    []ProcConn  `json:"proc,omitempty"`
+	Series  []PktSeries `json:"series,omitempty"`
+	Sources []string    `json:"sources,omitempty"`
 }
 
 // Merge appends all records of o to s.
@@ -152,6 +162,7 @@ func (s *Set) Merge(o *Set) {
 	s.SSH = append(s.SSH, o.SSH...)
 	s.Auth = append(s.Auth, o.Auth...)
 	s.Proc = append(s.Proc, o.Proc...)
+	s.Series = append(s.Series, o.Series...)
 	s.Sources = append(s.Sources, o.Sources...)
 }
 
@@ -168,14 +179,14 @@ func (s *Set) Sort() {
 
 // Empty reports whether the set has no records.
 func (s *Set) Empty() bool {
-	return len(s.Conns)+len(s.HTTP)+len(s.DNS)+len(s.TLS)+len(s.SSH)+len(s.Auth)+len(s.Proc) == 0
+	return len(s.Conns)+len(s.HTTP)+len(s.DNS)+len(s.TLS)+len(s.SSH)+len(s.Auth)+len(s.Proc)+len(s.Series) == 0
 }
 
 // Counts returns the number of records of each kind.
 func (s *Set) Counts() map[string]int {
 	return map[string]int{
 		"conn": len(s.Conns), "http": len(s.HTTP), "dns": len(s.DNS), "tls": len(s.TLS),
-		"ssh": len(s.SSH), "auth": len(s.Auth), "proc": len(s.Proc),
+		"ssh": len(s.SSH), "auth": len(s.Auth), "proc": len(s.Proc), "pkts": len(s.Series),
 	}
 }
 
@@ -218,4 +229,55 @@ func (s *Set) TimeRange() (float64, float64) {
 		see(s.Proc[i].TS)
 	}
 	return lo, hi
+}
+
+// Prune drops records older than before (connections by their end time).
+func (s *Set) Prune(before float64) {
+	s.Conns = pruneBy(s.Conns, func(c Conn) float64 { return c.End() }, before)
+	s.HTTP = pruneBy(s.HTTP, func(h HTTP) float64 { return h.TS }, before)
+	s.DNS = pruneBy(s.DNS, func(d DNS) float64 { return d.TS }, before)
+	s.TLS = pruneBy(s.TLS, func(t TLS) float64 { return t.TS }, before)
+	s.SSH = pruneBy(s.SSH, func(x SSH) float64 { return x.TS }, before)
+	s.Auth = pruneBy(s.Auth, func(a Auth) float64 { return a.TS }, before)
+	s.Proc = pruneBy(s.Proc, func(p ProcConn) float64 { return p.TS }, before)
+	s.Series = pruneBy(s.Series, func(p PktSeries) float64 {
+		if n := len(p.Pkts); n > 0 {
+			return p.Pkts[n-1].T
+		}
+		return p.TS
+	}, before)
+}
+
+// AttachSeries copies packet series onto the connections with the same UID
+// that have none (log input). It returns how many connections got one.
+func (s *Set) AttachSeries() int {
+	if len(s.Series) == 0 {
+		return 0
+	}
+	byUID := make(map[string]int, len(s.Series))
+	for i, p := range s.Series {
+		byUID[p.UID] = i
+	}
+	n := 0
+	for i := range s.Conns {
+		c := &s.Conns[i]
+		if len(c.Pkts) > 0 || c.UID == "" {
+			continue
+		}
+		if j, ok := byUID[c.UID]; ok {
+			c.Pkts = s.Series[j].Pkts
+			n++
+		}
+	}
+	return n
+}
+
+func pruneBy[T any](in []T, ts func(T) float64, before float64) []T {
+	out := in[:0]
+	for _, x := range in {
+		if ts(x) >= before {
+			out = append(out, x)
+		}
+	}
+	return out
 }

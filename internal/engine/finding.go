@@ -6,7 +6,6 @@ package engine
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"strings"
 	"time"
 )
@@ -94,8 +93,6 @@ func SeverityRank(s string) int {
 // IsAlert reports whether a finding of this severity is an alert (low or
 // above) rather than an informational observation.
 func IsAlert(severity string) bool { return SeverityRank(severity) <= 3 }
-
-func hostPair(a, b string) string { return fmt.Sprintf("%s → %s", a, b) }
 
 // FinalizeFinding assigns the stable ID and day of a finding built outside
 // the engine (for example research-mode findings).

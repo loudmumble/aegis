@@ -157,7 +157,7 @@ func RunEvents(set *events.Set, flows []*capture.NetworkFlow, cfg config.AegisCo
 		if err != nil {
 			return nil, err
 		}
-		defer store.Close()
+		defer func() { _ = store.Close() }()
 		eng, err = engine.New(cfg.Detect, store)
 		if err != nil {
 			return nil, fmt.Errorf("detectors: %w", err)
