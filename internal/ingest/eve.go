@@ -158,8 +158,10 @@ func ReadEVE(r io.Reader) (*events.Set, int, error) {
 				continue
 			}
 			d := events.DNS{TS: ts, UID: uid, OrigH: e.SrcIP, RespH: e.DestIP}
-			// Answers are logged from server to client: the client is dest.
-			if e.DNS.Type == "answer" || len(e.DNS.Answers) > 0 {
+			// Suricata 7 logs answers in the flow's direction (src is the
+			// client); older versions logged them from the server. The side
+			// on a DNS port is the resolver either way.
+			if isDNSPort(e.SrcPort) && !isDNSPort(e.DestPort) {
 				d.OrigH, d.RespH = e.DestIP, e.SrcIP
 			}
 			d.Query = strings.ToLower(strings.TrimSuffix(e.DNS.RRName, "."))
@@ -205,3 +207,5 @@ func ReadEVE(r io.Reader) (*events.Set, int, error) {
 	}
 	return set, skipped, sc.Err()
 }
+
+func isDNSPort(p int) bool { return p == 53 || p == 5353 || p == 853 }

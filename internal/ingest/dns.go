@@ -120,8 +120,8 @@ func ParseDNS(msg []byte) (*DNSMessage, error) {
 	return m, nil
 }
 
-// BuildDNSResponse encodes a DNS response with A records (and an optional
-// CNAME chain head). Used by the synthetic dataset generator and tests.
+// BuildDNSResponse encodes a DNS response with A and AAAA records (and an
+// optional CNAME chain head). Addresses that do not parse are left out. Used by the synthetic dataset generator and tests.
 func BuildDNSResponse(id uint16, query string, cname string, addrs []string) []byte {
 	encName := func(n string) []byte {
 		var b []byte
@@ -136,7 +136,13 @@ func BuildDNSResponse(id uint16, query string, cname string, addrs []string) []b
 	msg[2] = 0x81
 	msg[3] = 0x80
 	binary.BigEndian.PutUint16(msg[4:6], 1)
-	n := len(addrs)
+	var ips []net.IP
+	for _, a := range addrs {
+		if ip := net.ParseIP(a); ip != nil {
+			ips = append(ips, ip)
+		}
+	}
+	n := len(ips)
 	if cname != "" {
 		n++
 	}
@@ -153,14 +159,15 @@ func BuildDNSResponse(id uint16, query string, cname string, addrs []string) []b
 		msg = append(msg, cn...)
 		owner = []byte{0xc0 | byte(cnOff>>8), byte(cnOff)}
 	}
-	for _, a := range addrs {
-		ip := net.ParseIP(a).To4()
-		if ip == nil {
-			continue
-		}
+	for _, ip := range ips {
 		msg = append(msg, owner...)
-		msg = append(msg, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4)
-		msg = append(msg, ip...)
+		if v4 := ip.To4(); v4 != nil {
+			msg = append(msg, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4)
+			msg = append(msg, v4...)
+		} else {
+			msg = append(msg, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16)
+			msg = append(msg, ip.To16()...)
+		}
 	}
 	return msg
 }

@@ -53,14 +53,14 @@ type Options struct {
 
 // Result is the outcome of one pipeline run.
 type Result struct {
-	Source         string            `json:"source"`
-	Inputs         map[string]int    `json:"input_records"`
-	FlowsExtracted int               `json:"flows_extracted"`
-	FlowsAnalyzed  int               `json:"flows_analyzed"`
-	TotalPackets   int               `json:"total_packets"`
-	Report         *engine.Report    `json:"-"`
-	Findings       []engine.Finding  `json:"-"`
-	ResearchMode   bool              `json:"research_mode"`
+	Source         string           `json:"source"`
+	Inputs         map[string]int   `json:"input_records"`
+	FlowsExtracted int              `json:"flows_extracted"`
+	FlowsAnalyzed  int              `json:"flows_analyzed"`
+	TotalPackets   int              `json:"total_packets"`
+	Report         *engine.Report   `json:"-"`
+	Findings       []engine.Finding `json:"-"`
+	ResearchMode   bool             `json:"research_mode"`
 	// Research mode (legacy token-cadence rules) only:
 	Cadence         []*detection.CadenceResult `json:"-"`
 	Classification  map[string]int             `json:"cadence_classification"`

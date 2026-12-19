@@ -79,12 +79,12 @@ func (b *builder) intn(lo, hi int) int {
 // ---- TCP ----
 
 type tcpConn struct {
-	b                    *builder
-	client, server       string
-	cport, sport         int
-	t                    float64
-	closed               bool
-	mss                  int
+	b              *builder
+	client, server string
+	cport, sport   int
+	t              float64
+	closed         bool
+	mss            int
 }
 
 // tcp opens a connection with a three-way handshake at time t.
@@ -120,15 +120,15 @@ func (c *tcpConn) send(fromClient bool, n int, payload []byte, gap float64) {
 			seg = c.mss
 		}
 		var pl []byte
-		if first && payload != nil {
+		if first && len(payload) > 0 && len(payload) <= n {
+			// The captured prefix (protocol headers) goes out as its own
+			// segment, so that a truncated capture still holds whole
+			// headers: Zeek ignores the payload of snaplen-truncated packets.
 			pl = payload
-			if len(pl) > seg {
-				seg = len(pl)
-				if seg > c.mss {
-					pl = pl[:c.mss]
-					seg = c.mss
-				}
+			if len(pl) > c.mss {
+				pl = pl[:c.mss]
 			}
+			seg = len(pl)
 		}
 		c.pkt(fromClient, "PSH|ACK", seg, pl)
 		n -= seg

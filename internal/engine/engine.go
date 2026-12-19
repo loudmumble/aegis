@@ -60,7 +60,7 @@ type Report struct {
 	Findings []Finding `json:"findings"`
 	// Candidates are every scored entity, including those below threshold
 	// (used by `aegis calibrate`). Not serialized by default.
-	Candidates []Candidate `json:"-"`
+	Candidates []Candidate    `json:"-"`
 	Tags       map[string]int `json:"flow_tags"`
 	Suppressed map[string]int `json:"suppressed"`
 	Counts     map[string]int `json:"input_records"`

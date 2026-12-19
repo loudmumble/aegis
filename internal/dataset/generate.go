@@ -26,6 +26,10 @@ type GenOptions struct {
 	Splits   []string // default: train, test
 	Classes  []string // default: all
 	Workers  int
+	// FullPayload writes untruncated captures (zero-filled payloads) so
+	// that tools which reassemble streams, such as Zeek, can parse every
+	// message. Captures are several times larger.
+	FullPayload bool
 }
 
 // Generate writes a synthetic labeled dataset to root. Splits get disjoint
@@ -91,7 +95,7 @@ func Generate(root string, o GenOptions) (*Manifest, error) {
 				j := jobs[i]
 				id := fmt.Sprintf("%s-%03d", j.spec.Name, j.idx+1)
 				ids[i] = id
-				errs[i] = generateScenario(filepath.Join(root, j.split, id), id, j.spec, scenarioSeed(o.Seed, j.split, j.spec.Name, j.idx))
+				errs[i] = generateScenario(filepath.Join(root, j.split, id), id, j.spec, scenarioSeed(o.Seed, j.split, j.spec.Name, j.idx), o.FullPayload)
 			}
 		}()
 	}
@@ -121,7 +125,7 @@ func scenarioSeed(seed int64, split, class string, idx int) int64 {
 	return int64(h.Sum64() & 0x7fffffffffffffff)
 }
 
-func generateScenario(dir, id string, spec ClassSpec, seed int64) error {
+func generateScenario(dir, id string, spec ClassSpec, seed int64, fullPayload bool) error {
 	start := baseTime + float64(seed%(28*86400))
 	b := newBuilder(seed, start)
 	l := Labels{Version: FormatVersion, ID: id, Class: spec.Name, Category: spec.Category, Description: spec.Description,
@@ -132,7 +136,11 @@ func generateScenario(dir, id string, spec ClassSpec, seed int64) error {
 		return err
 	}
 	pcapPath := filepath.Join(dir, "capture.pcap")
-	if err := capture.WritePcapFileTruncated(pcapPath, b.pkts); err != nil {
+	write := capture.WritePcapFileTruncated
+	if fullPayload {
+		write = capture.WritePcapFile
+	}
+	if err := write(pcapPath, b.pkts); err != nil {
 		return err
 	}
 	pr, err := ingest.ReadPcapFile(pcapPath, 30)

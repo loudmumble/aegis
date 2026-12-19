@@ -21,14 +21,14 @@ const (
 
 // Provider addresses (TEST-NET-1/2 ranges; synthetic).
 var providerIPs = map[string]string{
-	"api.openai.com":           "192.0.2.10",
-	"api.anthropic.com":        "192.0.2.20",
-	"openrouter.ai":            "192.0.2.30",
+	"api.openai.com":                    "192.0.2.10",
+	"api.anthropic.com":                 "192.0.2.20",
+	"openrouter.ai":                     "192.0.2.30",
 	"generativelanguage.googleapis.com": "192.0.2.40",
-	"api.mistral.ai":           "192.0.2.50",
-	"api.githubcopilot.com":    "192.0.2.60",
-	"chatgpt.com":              "192.0.2.70",
-	"claude.ai":                "192.0.2.80",
+	"api.mistral.ai":                    "192.0.2.50",
+	"api.githubcopilot.com":             "192.0.2.60",
+	"chatgpt.com":                       "192.0.2.70",
+	"claude.ai":                         "192.0.2.80",
 }
 
 // providerCIDRSpan is the site's configured range for "openai" (used by the
@@ -286,15 +286,15 @@ func nonEmpty(s, def string) string {
 // llmSession simulates a program using an LLM API over TLS: prompt-sized
 // requests and token-streamed responses, in turns separated by tool work.
 type llmOpts struct {
-	sni      string // name in the ClientHello ("" = Encrypted Client Hello / no SNI)
-	name     string // real provider name (for DNS)
-	ip       string
-	dns      bool
-	client   string
-	turns    int
-	gapMed   float64 // median gap between turns
-	tokenMs  float64 // median inter-token gap
-	port     int
+	sni     string // name in the ClientHello ("" = Encrypted Client Hello / no SNI)
+	name    string // real provider name (for DNS)
+	ip      string
+	dns     bool
+	client  string
+	turns   int
+	gapMed  float64 // median gap between turns
+	tokenMs float64 // median inter-token gap
+	port    int
 }
 
 func llmSession(b *builder, host string, t0 float64, o llmOpts) float64 {

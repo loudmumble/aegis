@@ -129,4 +129,3 @@ func sigmoid(x float64) float64 { return 1 / (1 + math.Exp(-x)) }
 func round3(v float64) float64 { return math.Round(v*1000) / 1000 }
 
 func formatTS(t float64) string { return strconv.FormatFloat(t, 'f', 6, 64) }
-

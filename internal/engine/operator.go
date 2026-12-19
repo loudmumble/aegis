@@ -243,7 +243,17 @@ func AnalyzeHTTPSession(reqs []events.HTTP, restSeconds float64) HTTPSessionFeat
 	f.Diversity = clamp01(float64(f.Templates) / 15)
 	f.AgentScore = f.Tempo * (0.3 + 0.7*f.Adapt) * f.Diversity * (1 - 0.6*f.AssetFrac)
 
-	machineSpeed := f.MedianGap < 0.15 && f.ReqRate >= 4
+	// Machine speed: most requests come back to back, and either the whole
+	// session is fast or it holds a long fast burst of mostly misses (a
+	// scanner that slows down later). Page loads with assets also have short
+	// median gaps, but neither a high overall rate nor many 404s.
+	fast := 0
+	for _, g := range gaps {
+		if g < 0.15 {
+			fast++
+		}
+	}
+	machineSpeed := f.MedianGap < 0.15 && (f.ReqRate >= 4 || (fast >= 100 && f.NotFoundFrac >= 0.3))
 	switch {
 	case f.ScannerUA != "":
 		f.ScannerScore = 1

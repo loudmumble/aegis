@@ -61,6 +61,15 @@ type Result struct {
 // merges the evidence. Files whose format cannot be recognized are reported
 // with an error and skipped; a path that does not exist is an error.
 func Load(paths []string, opts Options) (*Result, error) {
+	if opts.Format != "" {
+		known := false
+		for _, f := range Formats {
+			known = known || f == opts.Format
+		}
+		if !known {
+			return nil, fmt.Errorf("unknown input format %q (use one of %s)", opts.Format, strings.Join(Formats, ", "))
+		}
+	}
 	if opts.FlowTimeout <= 0 {
 		opts.FlowTimeout = 30
 	}

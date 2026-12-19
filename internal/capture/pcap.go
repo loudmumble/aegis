@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"os"
@@ -42,6 +43,10 @@ type DecodedPacket struct {
 	// ClientHello, DNS answers, HTTP request lines); payloads are never
 	// stored or exported.
 	Payload []byte
+	// Seq and Ack are TCP sequence and acknowledgment numbers. They are only
+	// used when writing synthetic frames (WritePcapFile fills them in so
+	// that TCP reassemblers such as Zeek's see a consistent stream).
+	Seq, Ack uint32
 }
 
 // MaxKeptPayload caps how many payload bytes Decode keeps per packet.
@@ -618,6 +623,8 @@ func BuildEthernetFrame(p DecodedPacket) ([]byte, error) {
 	binary.BigEndian.PutUint16(l4[0:2], uint16(p.SrcPort))
 	binary.BigEndian.PutUint16(l4[2:4], uint16(p.DstPort))
 	if ipProto == 6 {
+		binary.BigEndian.PutUint32(l4[4:8], p.Seq)
+		binary.BigEndian.PutUint32(l4[8:12], p.Ack)
 		l4[12] = 5 << 4
 		l4[13] = tcpFlagByte(p.Flags)
 		binary.BigEndian.PutUint16(l4[14:16], 65535)
@@ -652,6 +659,39 @@ func WritePcapFileTruncated(path string, pkts []DecodedPacket) error {
 	return writePcap(path, pkts, true)
 }
 
+// seqTracker assigns TCP sequence and acknowledgment numbers to synthetic
+// packets: each direction of a connection starts at a deterministic initial
+// sequence number, advances by the payload length, and SYN and FIN each
+// consume one number.
+type seqTracker struct{ nextSeq map[string]uint32 }
+
+func newSeqTracker() *seqTracker { return &seqTracker{nextSeq: map[string]uint32{}} }
+
+func (t *seqTracker) assign(p DecodedPacket) (seq, ack uint32) {
+	key := fmt.Sprintf("%s:%d>%s:%d", p.SrcIP, p.SrcPort, p.DstIP, p.DstPort)
+	rev := fmt.Sprintf("%s:%d>%s:%d", p.DstIP, p.DstPort, p.SrcIP, p.SrcPort)
+	syn := strings.Contains(p.Flags, "SYN")
+	cur, ok := t.nextSeq[key]
+	if !ok || syn {
+		h := fnv.New32a()
+		h.Write([]byte(key))
+		cur = h.Sum32() &^ 0xff
+	}
+	seq = cur
+	cur += uint32(p.PayloadLen)
+	if syn {
+		cur++
+	}
+	if strings.Contains(p.Flags, "FIN") {
+		cur++
+	}
+	t.nextSeq[key] = cur
+	if strings.Contains(p.Flags, "ACK") {
+		ack = t.nextSeq[rev]
+	}
+	return seq, ack
+}
+
 func writePcap(path string, pkts []DecodedPacket, truncate bool) error {
 	f, err := os.Create(path)
 	if err != nil {
@@ -663,7 +703,11 @@ func writePcap(path string, pkts []DecodedPacket, truncate bool) error {
 		f.Close()
 		return err
 	}
+	seq := newSeqTracker()
 	for _, p := range pkts {
+		if p.Protocol == "tcp" && p.Seq == 0 && p.Ack == 0 {
+			p.Seq, p.Ack = seq.assign(p)
+		}
 		frame, err := BuildEthernetFrame(p)
 		if err != nil {
 			f.Close()

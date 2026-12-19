@@ -34,6 +34,10 @@ type Options struct {
 	// untuned deployment would see).
 	Untuned bool
 	Workers int
+	// LogDir is the scenario subdirectory read in zeek (log) mode (default
+	// "zeek"; "zeek-real" or "suricata-real" for real tool output, see
+	// scripts/run-zeek.sh and scripts/run-suricata.sh). Formats are detected per file.
+	LogDir string
 }
 
 // ScenarioResult is the outcome on one scenario.
@@ -57,8 +61,8 @@ type ScenarioResult struct {
 	// egress precision on known providers
 	EgressKnownTP, EgressKnownFP int `json:"-"`
 	// calibration samples
-	Conf   []float64 `json:"-"`
-	ConfOK []bool    `json:"-"`
+	Conf   []float64          `json:"-"`
+	ConfOK []bool             `json:"-"`
 	Cands  []engine.Candidate `json:"-"`
 	CandOK []bool             `json:"-"`
 }
@@ -173,13 +177,13 @@ func Run(ds *dataset.Dataset, o Options) (*Metrics, error) {
 // finding is the minimal shape both engines produce for scoring.
 type finding struct {
 	Detector, Class, Host, Peer, PeerName, Severity, Title string
-	Confidence                                         float64
+	Confidence                                             float64
 }
 
 func scoreScenario(s *dataset.Scenario, o Options, det config.DetectConfig) ScenarioResult {
 	r := ScenarioResult{ID: s.Labels.ID, Class: s.Labels.Class, Category: s.Labels.Category, HostDays: s.Labels.HostDays,
 		DetTP: map[string]int{}, DetFP: map[string]int{}, DetEx: map[string]int{}, DetMt: map[string]int{}}
-	files := s.Files(o.Mode)
+	files := s.FilesWithZeekDir(o.Mode, o.LogDir)
 	if len(files) == 0 {
 		r.Error = "no input files for mode " + o.Mode
 		return r

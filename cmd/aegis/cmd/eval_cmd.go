@@ -12,6 +12,7 @@ import (
 )
 
 var (
+	evLogDir         string
 	evDataset        string
 	evSplit          string
 	evMode           string
@@ -50,7 +51,7 @@ providers, and how often scanners and people are labeled as AI agents.
 		if err != nil {
 			return err
 		}
-		m, err := eval.Run(ds, eval.Options{Split: evSplit, Mode: evMode, Engine: evEngine, Detect: cfg.Detect, Cadence: cfg.Cadence, Untuned: evUntuned})
+		m, err := eval.Run(ds, eval.Options{Split: evSplit, Mode: evMode, Engine: evEngine, Detect: cfg.Detect, Cadence: cfg.Cadence, Untuned: evUntuned, LogDir: evLogDir})
 		if err != nil {
 			return err
 		}
@@ -163,6 +164,7 @@ func init() {
 	evalCmd.Flags().StringVarP(&evDataset, "dataset", "d", "./aegis-dataset", "Dataset directory")
 	evalCmd.Flags().StringVar(&evSplit, "split", "test", "Split to score (test, train or all)")
 	evalCmd.Flags().StringVar(&evMode, "input", "pcap", "Input to read from each scenario: pcap or zeek")
+	evalCmd.Flags().StringVar(&evLogDir, "log-dir", "zeek", "Scenario subdirectory read with --input zeek: zeek (Aegis-derived logs), or zeek-real / suricata-real (see scripts/run-zeek.sh, scripts/run-suricata.sh)")
 	evalCmd.Flags().StringVar(&evEngine, "engine", "aegis", "Engine: aegis or legacy (the pre-roadmap cadence rules)")
 	evalCmd.Flags().StringVarP(&evConfig, "config", "c", "", "Aegis config file (detector settings)")
 	evalCmd.Flags().BoolVar(&evJSON, "json", false, "Print JSON")

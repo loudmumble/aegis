@@ -14,6 +14,7 @@ var datasetCmd = &cobra.Command{
 }
 
 var (
+	dsFull     bool
 	dsOut      string
 	dsSeed     int64
 	dsPerClass int
@@ -37,7 +38,7 @@ The train and test splits use disjoint seeds; tune on train, report on test.
 The corpus is synthetic. It exists so the scorer and gates can run in CI;
 real lab captures labeled with 'aegis dataset label' should replace it.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		m, err := dataset.Generate(dsOut, dataset.GenOptions{Seed: dsSeed, PerClass: dsPerClass, Classes: dsClasses, Splits: dsSplits})
+		m, err := dataset.Generate(dsOut, dataset.GenOptions{Seed: dsSeed, PerClass: dsPerClass, Classes: dsClasses, Splits: dsSplits, FullPayload: dsFull})
 		if err != nil {
 			return err
 		}
@@ -66,6 +67,7 @@ func init() {
 	datasetGenerateCmd.Flags().IntVar(&dsPerClass, "per-class", 8, "Scenarios per class per split")
 	datasetGenerateCmd.Flags().StringSliceVar(&dsClasses, "class", nil, "Only these classes (repeatable; default all)")
 	datasetGenerateCmd.Flags().StringSliceVar(&dsSplits, "splits", []string{"train", "test"}, "Splits to generate")
+	datasetGenerateCmd.Flags().BoolVar(&dsFull, "full-payload", false, "Write untruncated captures (larger; needed to run real Zeek or Suricata on them)")
 	datasetCmd.AddCommand(datasetGenerateCmd, datasetClassesCmd)
 	rootCmd.AddCommand(datasetCmd)
 }

@@ -40,13 +40,16 @@ func sigmaUUID(s string) string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", h[0:4], h[4:6], h[6:8], h[8:10], h[10:16])
 }
 
+// yq quotes s as a YAML single-quoted scalar.
+func yq(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+
 // Sigma renders a Sigma rule YAML document for r.
 func (r SigmaRule) Sigma() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "title: %s\n", r.Title)
+	fmt.Fprintf(&b, "title: %s\n", yq(r.Title))
 	fmt.Fprintf(&b, "id: %s\n", sigmaUUID(r.RuleID))
 	b.WriteString("status: experimental\n")
-	fmt.Fprintf(&b, "description: %s\n", r.Description)
+	fmt.Fprintf(&b, "description: %s\n", yq(r.Description))
 	b.WriteString("references:\n    - https://github.com/loudmumble/aegis\n")
 	b.WriteString("author: Aegis\n")
 	b.WriteString("date: 2026-12-19\n")
@@ -56,15 +59,15 @@ func (r SigmaRule) Sigma() string {
 	}
 	b.WriteString("logsource:\n    product: aegis\n    service: findings\n")
 	b.WriteString("detection:\n    selection:\n")
-	fmt.Fprintf(&b, "        rule.id: '%s'\n", r.RuleID)
+	fmt.Fprintf(&b, "        rule.id: %s\n", yq(r.RuleID))
 	if r.Class != "" {
-		fmt.Fprintf(&b, "        aegis.class: '%s'\n", r.Class)
+		fmt.Fprintf(&b, "        aegis.class: %s\n", yq(r.Class))
 	}
 	b.WriteString("    condition: selection\n")
 	b.WriteString("fields:\n    - source.ip\n    - destination.ip\n    - destination.domain\n    - aegis.confidence\n    - aegis.triage.why\n")
 	b.WriteString("falsepositives:\n")
 	for _, f := range r.FalsePos {
-		fmt.Fprintf(&b, "    - %s\n", f)
+		fmt.Fprintf(&b, "    - %s\n", yq(f))
 	}
 	fmt.Fprintf(&b, "level: %s\n", r.Level)
 	return b.String()

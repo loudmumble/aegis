@@ -121,7 +121,12 @@ type Scenario struct {
 
 // Files returns the input files of the scenario for an input mode:
 // "pcap" (capture.pcap + host logs) or "zeek" (Zeek logs + host logs).
-func (s *Scenario) Files(mode string) []string {
+func (s *Scenario) Files(mode string) []string { return s.FilesWithZeekDir(mode, "zeek") }
+
+// FilesWithZeekDir is Files with the Zeek log subdirectory named: "zeek"
+// holds logs Aegis derived from the capture; logs produced by running real
+// Zeek on the capture can sit beside them (for example in "zeek-real").
+func (s *Scenario) FilesWithZeekDir(mode, zeekDir string) []string {
 	var out []string
 	switch mode {
 	case "pcap":
@@ -129,7 +134,10 @@ func (s *Scenario) Files(mode string) []string {
 			out = append(out, p)
 		}
 	case "zeek":
-		if d := filepath.Join(s.Dir, "zeek"); exists(d) {
+		if zeekDir == "" {
+			zeekDir = "zeek"
+		}
+		if d := filepath.Join(s.Dir, zeekDir); exists(d) {
 			out = append(out, d)
 		}
 	}
