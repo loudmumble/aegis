@@ -5,6 +5,7 @@ go 1.24.2
 require github.com/spf13/cobra v1.9.1
 
 require (
+	github.com/loudmumble/mtls-core v0.3.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.38.2
 )
