@@ -192,3 +192,9 @@ MIT, see [LICENSE](LICENSE).
 ---
 
 Built by [loudmumble](https://github.com/loudmumble). Research and tooling at [loudmumble.com](https://loudmumble.com).
+
+---
+
+### Commercial Licensing, Audits & Advisory
+Maintained by **loudmumble LLC** ([loudmumble.com](https://loudmumble.com)).  
+Available for agentic AI & MCP security audits, sovereign local-first AI isolation pilots, custom security tooling, and commercial licensing inquiries: **dev@loudmumble.com**.
